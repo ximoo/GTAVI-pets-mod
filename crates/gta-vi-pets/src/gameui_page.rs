@@ -342,12 +342,24 @@ fn spec() -> &'static GameUiLayout {
     SPEC.get_or_init(GameUiLayout::embedded)
 }
 
-/// Whether the 3-tab native GameUI page is live (L2). `settings.rs` short-circuits its
-/// self-drawn 14-row page whenever this is true, enforcing L1/L2 exclusivity.
-pub fn gameui_active() -> bool {
+/// Whether the 3-tab native GameUI page exists and the host exposes the GameUI API.
+/// This says nothing about whether the page is on screen: use [`gameui_active`] for that.
+pub fn gameui_available() -> bool {
     !SHUTDOWN_DEFERRED.load(Ordering::Acquire)
         && handles_slot().lock().unwrap_or_else(|e| e.into_inner()).is_valid()
         && gui::active()
+}
+
+/// Whether the 3-tab native GameUI page is open right now and owns keyboard input (L2).
+/// `settings.rs` short-circuits its self-drawn page while this is true, enforcing L1/L2
+/// exclusivity. A merely existing (closed) page must not count as active, otherwise the
+/// hotkey that opens it is gated off and every tick looks like a menu is up.
+pub fn gameui_active() -> bool {
+    if !gameui_available() {
+        return false;
+    }
+    let page_id = handles_slot().lock().unwrap_or_else(|e| e.into_inner()).page_id;
+    page_id != 0 && gui::is_open(page_id)
 }
 
 /// Probe the GameUI ABI once in `vise_plugin_init`; no page API is called here.
@@ -360,17 +372,19 @@ pub fn probe() -> bool {
 }
 
 /// Ensure the native 3-tab page exists (script fiber), creating it if needed.
+/// Returns whether the native page exists and can be opened (not whether it is open).
 pub fn ensure_created() -> bool {
     if CREATED.load(Ordering::Acquire) || SHUTDOWN_DEFERRED.load(Ordering::Acquire) {
-        return gameui_active();
+        return gameui_available();
     }
     create()
 }
 
 /// Create the native 3-tab page on demand (script fiber).
+/// Returns whether the native page exists and can be opened (not whether it is open).
 pub fn create() -> bool {
     if CREATED.load(Ordering::Acquire) || SHUTDOWN_DEFERRED.load(Ordering::Acquire) {
-        return gameui_active();
+        return gameui_available();
     }
     CREATED.store(true, Ordering::Release);
     let layout = spec();
@@ -422,17 +436,18 @@ pub fn shutdown_deferred() {
     }
 }
 
-/// Open the native page (jump entry from `register_pause_entry` when L2 is active).
-pub fn open() {
-    if !gameui_active() {
-        return;
+/// Open the native page (jump entry from `register_pause_entry` or the menu hotkey).
+/// Returns true only when the page is open after the call.
+pub fn open() -> bool {
+    if !gameui_available() {
+        return false;
     }
     if companion::interaction_menu_open() {
         companion::close_interaction_menu();
     }
     let page_id = handles_slot().lock().unwrap_or_else(|e| e.into_inner()).page_id;
     if page_id == 0 {
-        return;
+        return false;
     }
     // Refresh the Draft/Snapshot transaction from committed INI + runtime KeyMap on each open,
     // so a previously captured key or restored F6 binding is never overwritten by a stale Draft.
@@ -443,7 +458,16 @@ pub fn open() {
     if gui::open_page(page_id) {
         pets_host::log_line(&format!("gameui: page open id={page_id} st=0"));
         pets_host::emit_event("pets.settings.open", "");
+        true
+    } else {
+        false
     }
+}
+
+/// Create the page if needed and open it; false when native GameUI is unavailable so the
+/// caller can fall back to the self-drawn settings page.
+pub fn try_open() -> bool {
+    ensure_created() && open()
 }
 
 /// Explicit Cancel / Back: discard the Draft without writing the INI.

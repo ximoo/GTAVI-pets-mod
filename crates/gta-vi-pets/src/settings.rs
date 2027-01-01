@@ -634,8 +634,7 @@ pub fn close_page() {
 }
 
 pub fn open_page() {
-    if crate::gameui_page::ensure_created() && l2_active() {
-        crate::gameui_page::open();
+    if crate::gameui_page::try_open() {
         return;
     }
     CURSOR.store(0, Ordering::Relaxed);

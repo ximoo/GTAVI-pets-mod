@@ -381,12 +381,11 @@ unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
             && !settings::page_open()
             && !rename_ui::blocks_hotkeys()
         {
-            if gameui_page::ensure_created() && gameui_page::gameui_active() {
-                gameui_page::open();
-            } else {
+            let native = gameui_page::try_open();
+            if !native {
                 settings::open_page();
             }
-            pets_host::log_line("settings: opened via menu hotkey");
+            pets_host::log_line(&format!("settings: opened via menu hotkey native={native}"));
             continue;
         }
         if gameui_page::gameui_active() {
@@ -443,9 +442,7 @@ unsafe extern "system" fn on_pause_select(_user: *mut c_void, entry: vise_handle
         return 0;
     }
     PAUSE_ENTRY.store(pack_handle(entry), Ordering::Release);
-    if gameui_page::ensure_created() && gameui_page::gameui_active() {
-        gameui_page::open();
-    } else {
+    if !gameui_page::try_open() {
         settings::open_page();
         if let Some(h) = pets_host::host() {
             if let Some(active) = h.set_pause_page_active {
