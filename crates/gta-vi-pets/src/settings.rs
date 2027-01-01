@@ -716,7 +716,7 @@ fn fmt_num(v: f64) -> String {
 
 fn row_value(id: i32, zh: bool) -> String {
     if id == ROW_ENABLE {
-        return onoff(companion::enabled());
+        return onoff_label(companion::enabled(), zh);
     }
     if id == 1112 {
         let key = if companion::enabled() {
@@ -736,19 +736,24 @@ fn row_value(id: i32, zh: bool) -> String {
     }
     let c = companion::config_snapshot();
     match id {
-        1101 => onoff(c.attack_lethal),
-        1102 => onoff(c.auto_defend),
-        1103 => onoff(c.real_follow),
-        1104 => onoff(c.allow_truck_bed),
-        1105 => onoff(c.show_hud),
-        1106 => onoff(c.invincible_dog),
-        1107 => onoff(c.allow_entering_interiors),
+        1101 => onoff_label(c.attack_lethal, zh),
+        1102 => onoff_label(c.auto_defend, zh),
+        1103 => onoff_label(c.real_follow, zh),
+        1104 => onoff_label(c.allow_truck_bed, zh),
+        1105 => onoff_label(c.show_hud, zh),
+        1106 => onoff_label(c.invincible_dog, zh),
+        1107 => onoff_label(c.allow_entering_interiors, zh),
         1108 => fmt_num(c.whistle_volume as f64),
         1109 => fmt_num(c.search_radius as f64),
         1110 => fmt_num(c.roam_radius as f64),
         1111 => fmt_num(c.teleport_distance as f64),
         _ => String::new(),
     }
+}
+
+/// Human-readable ON/OFF label for the settings page (`settings_on` / `settings_off`).
+fn onoff_label(on: bool, zh: bool) -> String {
+    tr(lang_enum(zh), if on { "settings_on" } else { "settings_off" }).to_string()
 }
 
 fn onoff(on: bool) -> String {
@@ -807,6 +812,13 @@ pub fn on_key(vk: u32, down: i32, mods: u32) -> bool {
     let code = vk as i32;
     let cur = CURSOR.load(Ordering::Relaxed) as usize;
     let row_count = ui().settings.row_count;
+    // The same MenuToggle key that opens this page closes it again (toggle), matching the
+    // L1 interaction menu. Esc / B also close and hand control back to the pause entry.
+    if code == keymap().vk(pets_core::api::legacy::input::Action::MenuToggle).unwrap_or_default() {
+        close_page_ui();
+        pets_core::api::legacy::input::log_consumed(ConsumeLayer::SettingsPage, code);
+        return true;
+    }
     match code {
         VK_ESCAPE | VK_PAD_B => close_page_ui(),
         VK_UP | VK_PAD_DUP => CURSOR.store(((cur + row_count - 1) % row_count) as u32, Ordering::Relaxed),

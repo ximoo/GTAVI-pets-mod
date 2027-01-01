@@ -565,31 +565,43 @@ pub fn on_key(key: u32, down: bool, up: bool) {
     }
 }
 
-/// Dispatch a chosen nested row through the live L0 / rename paths. Rows whose owning feature
-/// lands in a later phase emit the selection event only and never claim a fake result.
-fn dispatch_row_action(rt: &mut Runtime, action: &str, km: &KeyMap) {
-    let l0_action = match action {
-        "pet_summon_or_release" => Some(Action::SummonOrDismiss),
-        "pet_cmd_follow" => Some(Action::Follow),
-        "pet_play" => Some(Action::Play),
-        _ => None,
-    };
-    if let Some(a) = l0_action {
-        if let Some(vk) = km.vk(a) {
-            let _ = with_host(|h| h.on_event(vk as u32, false, false));
+/// Dispatch a chosen nested row through the live pet commands / rename editor. Rows whose
+/// owning feature is still declarative-only (递枪 / 拿包 / 销赃带回) emit the selection
+/// event and close the menu without claiming a fake result.
+fn dispatch_row_action(rt: &mut Runtime, action: &str, _km: &KeyMap) {
+    match action {
+        "pet_summon_or_release" => {
+            let _ = with_host(|h| pet::pet_summon_or_dismiss(h));
         }
-        return;
-    }
-    if action == "pet_rename" {
-        if let Some(avatar) = rt.interaction_state.as_ref().and_then(|s| s.pet_avatar.as_ref()) {
-            crate::begin_rename(RenameOrigin::L1Roster, &avatar.uid, &avatar.name);
-            settings::set_editing(true);
+        "pet_cmd_follow" => {
+            let _ = with_host(|h| pet::pet_cmd_follow(h));
         }
-        rt.interaction_open = false;
-        rt.interaction_state = None;
-        rt.cursor = 0;
-        log_line("interact_menu: close");
+        "pet_play" => {
+            let _ = with_host(|h| pet::pet_cmd_play(h));
+        }
+        "pet_stable" => {
+            let _ = with_host(|h| pet::pet_toggle_home(h));
+        }
+        "pet_outfit_preview" => {
+            pet_look_step(1);
+            log_line("interact_menu: outfit step next");
+        }
+        "pet_release" => {
+            let ok = with_host(|h| pet::pet_release_active(h)).unwrap_or(false);
+            log_line(&format!("interact_menu: release ok={}", ok as i32));
+        }
+        "pet_rename" => {
+            if let Some(avatar) = rt.interaction_state.as_ref().and_then(|s| s.pet_avatar.as_ref()) {
+                crate::begin_rename(RenameOrigin::L1Roster, &avatar.uid, &avatar.name);
+                settings::set_editing(true);
+            }
+        }
+        _ => {}
     }
+    rt.interaction_open = false;
+    rt.interaction_state = None;
+    rt.cursor = 0;
+    log_line("interact_menu: close");
 }
 
 fn interact_menu_key(rt: &mut Runtime, vk: i32, km: &KeyMap) {

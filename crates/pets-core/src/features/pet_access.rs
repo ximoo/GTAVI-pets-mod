@@ -109,6 +109,12 @@ pub fn pet_summon_or_dismiss(host: &mut dyn Host) {
     pet_lock().summon_or_dismiss(host);
 }
 
+/// Release the active companion in one step (D2: farewell → wild AI → archive `Released`,
+/// never `delete_entity`). Returns false when the op lock or post-spawn cooldown refuses.
+pub fn pet_release_active(host: &mut dyn Host) -> bool {
+    pet_lock().release_active(host)
+}
+
 /// `pet_test_spawn_human()`.
 pub fn pet_test_spawn_human(host: &mut dyn Host) {
     pet_lock().test_spawn_human(host);

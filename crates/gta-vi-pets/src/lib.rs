@@ -370,24 +370,6 @@ unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
     }
     for (vk, down, mods, _) in keys {
         let repeat = (mods & pets_abi::VISE_KEY_MOD_REPEAT) != 0;
-        // Dedicated direct settings hotkey: the configured MenuToggle opens the PETs
-        // settings page even when the host reserves F6 for cursor lock or omits the pause
-        // capability. Esc still opens the native pause menu with our registered entry.
-        let menu_vk = settings::keymap().vk(pets_core::api::legacy::input::Action::MenuToggle);
-        if down != 0
-            && !repeat
-            && menu_vk == Some(vk as i32)
-            && !gameui_page::gameui_active()
-            && !settings::page_open()
-            && !rename_ui::blocks_hotkeys()
-        {
-            let native = gameui_page::try_open();
-            if !native {
-                settings::open_page();
-            }
-            pets_host::log_line(&format!("settings: opened via menu hotkey native={native}"));
-            continue;
-        }
         if gameui_page::gameui_active() {
             gameui_page::on_key(vk, down, mods);
             continue;
