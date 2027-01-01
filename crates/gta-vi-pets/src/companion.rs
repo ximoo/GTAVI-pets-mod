@@ -22,8 +22,10 @@ use pets_core::api::legacy::i18n::Language;
 use pets_core::api::legacy::interact_menu as im;
 use pets_core::api::legacy::menu::{
     assemble_interaction_menu, interaction_menu_open_log, interaction_menu_select_log,
-    take_rename_request, Anchor, InteractionMenuState, PartnerCharacter, PetAvatarSource,
+    take_rename_request, InteractionMenuState, PetAvatarSource,
 };
+#[cfg(test)]
+use pets_core::api::legacy::menu::{Anchor, PartnerCharacter};
 use pets_core::api::legacy::pet::{self, Host as CoreHost};
 use pets_core::api::legacy::rename::RenameOrigin;
 use pets_host::adapters::vise_gamepad;
@@ -406,16 +408,20 @@ fn refresh_interaction_menu() {
         rt.avatar_ok = ok;
         rt.species = species;
         rt.bond_level = bond_level;
-        if open_interaction_menu(
+        if let Some(state) = assemble_interaction_menu(
             probe.partner_present,
             probe.partner_character,
             &name,
             &uid,
             avatar_source,
             probe.anchor,
-        )
-        .is_some()
-        {
+        ) {
+            // Assign directly on the held guard: calling `open_interaction_menu` here would
+            // re-lock the non-reentrant `RUNTIME` mutex and deadlock the script tick.
+            rt.interaction_open = true;
+            rt.interaction_state = Some(state.clone());
+            rt.cursor = 0;
+            log_line(&interaction_menu_open_log(&state));
             im::avatar_log(avatar_source, ok);
         }
     } else if rt.interaction_open {
@@ -633,6 +639,9 @@ fn interact_menu_key(rt: &mut Runtime, vk: i32, km: &KeyMap) {
 
 /// Assemble and open the L1 dual-protagonist floating context interaction menu.
 /// Returns `None` when no active pet exists (no empty placeholder).
+/// Test-only: the live tick opens the panel inline while holding `RUNTIME`, because
+/// calling this function from inside that guard would self-deadlock on the mutex.
+#[cfg(test)]
 pub fn open_interaction_menu(
     partner_present: bool,
     partner_character: PartnerCharacter,
