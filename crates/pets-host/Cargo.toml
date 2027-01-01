@@ -1,0 +1,16 @@
+[package]
+name = "pets-host"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "VISE C ABI 1.10 host adapter for GTA-VI-PETs"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+pets-abi = { path = "../pets-abi" }
+pets-native = { path = "../pets-native" }
+pets-win = { path = "../pets-win" }
+pets-core = { path = "../pets-core" }

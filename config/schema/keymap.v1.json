@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "GTA-VI-PETs://config/schema/keymap.v1.json",
+  "schema_version": 1,
+  "title": "GTA-VI-PETs runtime KeyMap ([keys] / config/keymap.json)",
+  "description": "§3.5 / §12.4: all key bindings and the two-tier reserved-key table are data-driven. Source code only dispatches on `Action` enum and `KeyMap`, never on raw VK literals.",
+  "type": "object",
+  "required": ["schema_version", "reserved", "actions"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "reserved": {
+      "type": "object",
+      "required": ["absolute_vk", "coexist_vk"],
+      "properties": {
+        "absolute_vk": {
+          "type": "array",
+          "description": "Never bindable keys (F6, F9, Insert, F1-F5/F7/F8/F10-F12, backtick, arrows, Enter, Backspace, Esc, movement keys).",
+          "items": { "type": "integer", "minimum": 1, "maximum": 255 }
+        },
+        "coexist_vk": {
+          "type": "array",
+          "description": "Native-coexistence exception keys (E / PadX): consume only on long-press criteria, otherwise return to native interaction.",
+          "items": { "type": "integer", "minimum": 1, "maximum": 255 }
+        }
+      },
+      "additionalProperties": false
+    },
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["action", "default_vk", "default_pad"],
+        "properties": {
+          "action": { "type": "string", "minLength": 1 },
+          "default_vk": { "type": "integer", "minimum": 1, "maximum": 255 },
+          "default_pad": { "type": "integer", "minimum": 0 },
+          "coexist": { "type": "boolean", "default": false },
+          "long_press_ms": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

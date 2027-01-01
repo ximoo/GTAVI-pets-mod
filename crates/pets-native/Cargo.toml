@@ -1,0 +1,12 @@
+[package]
+name = "pets-native"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+pets-abi = { path = "../pets-abi" }

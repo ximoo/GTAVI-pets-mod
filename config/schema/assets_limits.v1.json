@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "GTA-VI-PETs://config/schema/assets_limits.v1.json",
+  "schema_version": 1,
+  "title": "GTA-VI-PETs injected asset limits (config/assets_limits.json)",
+  "description": "§12.4 / §12.6: entry counts, string lengths and file size caps live in versioned config, never in source code. Structural memory-safety bounds remain centralized in pets_abi::limits.",
+  "type": "object",
+  "required": ["schema_version", "limits"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "limits": {
+      "type": "object",
+      "required": [
+        "max_packs", "max_entries_per_pack", "max_total_entries",
+        "max_file_bytes", "max_id_len", "max_string_len",
+        "max_species_per_entry", "max_constraints_depth"
+      ],
+      "properties": {
+        "max_packs": { "type": "integer", "minimum": 1 },
+        "max_entries_per_pack": { "type": "integer", "minimum": 1 },
+        "max_total_entries": { "type": "integer", "minimum": 1 },
+        "max_file_bytes": { "type": "integer", "minimum": 1 },
+        "max_id_len": { "type": "integer", "minimum": 1 },
+        "max_string_len": { "type": "integer", "minimum": 1 },
+        "max_species_per_entry": { "type": "integer", "minimum": 1 },
+        "max_constraints_depth": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

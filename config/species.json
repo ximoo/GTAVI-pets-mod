@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "species": {
+    "dog": { "can_enter_interior": true,  "allowed_ride": ["Cabin", "TruckBed"], "can_carry_bag": true,  "can_fetch_weapon": true,  "can_stealth_mark": false, "can_share_first_person_view": false, "can_mount": false, "saddle_bag_slots": 0, "can_attack": true,  "can_wear_outfit": true,  "recruit": "direct" },
+    "cat": { "can_enter_interior": true,  "allowed_ride": ["Cabin", "TruckBed"], "can_carry_bag": false, "can_fetch_weapon": false, "can_stealth_mark": true,  "can_share_first_person_view": false, "can_mount": false, "saddle_bag_slots": 0, "can_attack": false, "can_wear_outfit": false, "recruit": "direct" },
+    "bird": { "can_enter_interior": false, "allowed_ride": ["TruckBed"],          "can_carry_bag": false, "can_fetch_weapon": false, "can_stealth_mark": true,  "can_share_first_person_view": true,  "can_mount": false, "saddle_bag_slots": 0, "can_attack": false, "can_wear_outfit": false, "recruit": "conditional" },
+    "horse": { "can_enter_interior": false, "allowed_ride": [],                   "can_carry_bag": false, "can_fetch_weapon": false, "can_stealth_mark": false, "can_share_first_person_view": false, "can_mount": true,  "saddle_bag_slots": 2, "can_attack": false, "can_wear_outfit": false, "recruit": "conditional" },
+    "alligator": { "can_enter_interior": false, "allowed_ride": ["TruckBed"],     "can_carry_bag": false, "can_fetch_weapon": false, "can_stealth_mark": false, "can_share_first_person_view": false, "can_mount": false, "saddle_bag_slots": 0, "can_attack": false, "can_wear_outfit": false, "recruit": "conditional" },
+    "wildlife": { "can_enter_interior": false, "allowed_ride": ["TruckBed"],      "can_carry_bag": false, "can_fetch_weapon": false, "can_stealth_mark": false, "can_share_first_person_view": false, "can_mount": false, "saddle_bag_slots": 0, "can_attack": false, "can_wear_outfit": false, "recruit": "subdue_and_calm" }
+  }
+}

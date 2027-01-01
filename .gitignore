@@ -1,0 +1,25 @@
+# build outputs
+/target/
+/dist/
+/build/
+/bin/
+*.dll
+*.exe
+*.asi
+*.pdb
+*.lib
+*.exp
+*.obj
+
+# runtime data, logs, dumps, game resources
+*.log
+*.dmp
+*.mdmp
+*.rpf
+*.ytd
+*.ydd
+*.zdd
+*.zip
+*.7z
+__pycache__/
+.vs/

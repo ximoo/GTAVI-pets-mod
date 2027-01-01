@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "GTA-VI-PETs://config/schema/settings_rows.v1.json",
+  "schema_version": 1,
+  "title": "GTA-VI-PETs native Settings Tab 1 row spec (1100..1111)",
+  "description": "§3.1: row ids, min/max/step and help i18n keys are data-driven; §12.4 forbids numeric thresholds and literal UI copy in Rust sources. Row 1112 (dead status row) is removed.",
+  "type": "object",
+  "required": ["schema_version", "rows"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "rows": {
+      "type": "array",
+      "minItems": 12,
+      "items": {
+        "type": "object",
+        "required": ["row_id", "kind", "label_key", "help_key", "ini_key"],
+        "properties": {
+          "row_id": { "type": "integer", "minimum": 1100, "maximum": 1111 },
+          "kind": { "enum": ["toggle", "number"] },
+          "label_key": { "type": "string", "pattern": "^[a-z0-9_.]+$" },
+          "help_key": { "type": "string", "pattern": "^[a-z0-9_.]+$" },
+          "ini_key": { "type": "string", "minLength": 1 },
+          "default": { "type": ["boolean", "number"] },
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "step": { "type": "number", "exclusiveMinimum": 0 },
+          "species_gate": { "type": "string", "minLength": 1 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

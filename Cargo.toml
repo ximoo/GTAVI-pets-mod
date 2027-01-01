@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pets-abi",
+    "crates/pets-native",
+    "crates/pets-win",
+    "crates/pets-core",
+    "crates/pets-host",
+    "crates/gta-vi-pets",
+]
+
+[profile.release]
+debug = 0
+panic = "abort"
+lto = "thin"
+codegen-units = 1

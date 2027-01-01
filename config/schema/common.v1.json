@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "GTA-VI-PETs://config/schema/common.v1.json",
+  "schema_version": 1,
+  "title": "GTA-VI-PETs versioned config common rules",
+  "description": "§12.4 zero-hardcoding data contract: every data file carries schema_version; missing or invalid files must fall back to the embedded default manifest and log `config: fallback embedded schema=<v>`. Data lives in the plugin's own directory (config/, outfits/, locales/, assets/) or is embedded in GTA-VI-PETs.asi: zero VFS, zero packages\\, no VISE changes.",
+  "type": "object",
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonically increasing schema version of this document."
+    }
+  },
+  "additionalProperties": true,
+  "x-policy": {
+    "fallback_log": "config: fallback embedded schema=<v>",
+    "data_sources": ["config/", "outfits/", "locales/", "assets/", "embedded"],
+    "forbidden_sources": ["VFS", "packages\\"],
+    "authoritative_native_hashes": "pets_abi::natives (build-time codegen from profiles/natives.1.0.2.1.json)",
+    "structural_limits": "pets_abi::limits"
+  }
+}

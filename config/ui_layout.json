@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "keys": {
+    "event_queue_max": 128
+  },
+  "settings": {
+    "row_count": 14,
+    "back_suppress_ms": 300,
+    "title_key": "settings_title",
+    "hint_key": "settings_hint",
+    "on_key": "settings_on",
+    "off_key": "settings_off",
+    "labels": [
+      "settings_row_0",
+      "settings_row_1",
+      "settings_row_2",
+      "settings_row_3",
+      "settings_row_4",
+      "settings_row_5",
+      "settings_row_6",
+      "settings_row_7",
+      "settings_row_8",
+      "settings_row_9",
+      "settings_row_10",
+      "settings_row_11",
+      "settings_row_12",
+      "settings_row_13"
+    ]
+  },
+  "gameui": {
+    "page_title_key": "settings_gameui_title",
+    "status_help_key": "settings_gameui_status",
+    "status_enabled_key": "settings_gameui_enabled",
+    "status_disabled_key": "settings_gameui_disabled",
+    "apply_key": "settings_gameui_apply",
+    "cancel_key": "settings_gameui_cancel",
+    "apply_row": 1150,
+    "cancel_row": 1151,
+    "tab_keys": ["settings_tab_pet", "settings_tab_roster", "settings_tab_appearance"],
+    "pet": {
+      "section_key": "settings_section_pet",
+      "rows": [
+        { "id": 1100, "kind": "bool", "label_key": "settings_row_0", "ini": "enabled", "default": 1 },
+        { "id": 1101, "kind": "bool", "label_key": "settings_row_1", "ini": "AttackLethal", "default": 1 },
+        { "id": 1102, "kind": "bool", "label_key": "settings_row_2", "ini": "AutoDefend", "default": 1 },
+        { "id": 1103, "kind": "bool", "label_key": "settings_row_3", "ini": "RealFollow", "default": 1 },
+        { "id": 1104, "kind": "bool", "label_key": "settings_row_4", "ini": "AllowTruckBed", "default": 1 },
+        { "id": 1105, "kind": "bool", "label_key": "settings_row_5", "ini": "ShowHud", "default": 1 },
+        { "id": 1106, "kind": "bool", "label_key": "settings_row_6", "ini": "InvincibleDog", "default": 1 },
+        { "id": 1107, "kind": "bool", "label_key": "settings_row_7", "ini": "AllowEnteringInteriors", "default": 0 },
+        { "id": 1108, "kind": "int", "label_key": "settings_row_8", "ini": "WhistleVolume", "min": 0, "max": 100, "step": 5, "default": 50 },
+        { "id": 1109, "kind": "int", "label_key": "settings_row_9", "ini": "SearchRadius", "min": 5, "max": 50, "step": 5, "default": 20 },
+        { "id": 1110, "kind": "int", "label_key": "settings_row_10", "ini": "RoamRadius", "min": 2, "max": 20, "step": 1, "default": 8 },
+        { "id": 1111, "kind": "int", "label_key": "settings_row_11", "ini": "TeleportDistance", "min": 10, "max": 150, "step": 5, "default": 50 }
+      ]
+    },
+    "roster": {
+      "section_key": "settings_section_roster",
+      "summary_row": 1199,
+      "slots": [1200, 1201, 1202],
+      "slot_label_keys": ["settings_roster_slot_0", "settings_roster_slot_1", "settings_roster_slot_2"],
+      "actions": [
+        { "id": 1203, "action": "set_active", "label_key": "settings_roster_act_active" },
+        { "id": 1204, "action": "summon", "label_key": "settings_roster_act_summon" },
+        { "id": 1205, "action": "follow", "label_key": "settings_roster_act_follow" },
+        { "id": 1206, "action": "stay", "label_key": "settings_roster_act_stay" },
+        { "id": 1207, "action": "bond", "label_key": "settings_roster_act_bond" },
+        { "id": 1208, "action": "release", "label_key": "settings_roster_act_release" }
+      ],
+      "rename_row": 1209,
+      "rename_label_key": "settings_roster_rename",
+      "history_rows": [1210, 1211, 1212],
+      "history_label_key": "settings_roster_history"
+    },
+    "appearance": {
+      "section_key": "settings_section_appearance",
+      "preview_row": 1300,
+      "preview_label_key": "settings_appearance_preview",
+      "categories": [
+        { "id": 1301, "category": "harness", "label_key": "settings_outfit_harness" },
+        { "id": 1302, "category": "collar", "label_key": "settings_outfit_collar" },
+        { "id": 1303, "category": "armor", "label_key": "settings_outfit_armor" },
+        { "id": 1304, "category": "pattern", "label_key": "settings_outfit_pattern" }
+      ],
+      "keys": [
+        { "id": 1310, "action": "capture", "label_key": "settings_key_capture" },
+        { "id": 1311, "action": "restore_defaults", "label_key": "settings_key_defaults" },
+        { "id": 1312, "action": "restore_legacy_f6", "label_key": "settings_key_legacy_f6" }
+      ]
+    }
+  },
+  "colors": {
+    "pink": "0xFF2D7AFF",
+    "cyan": "0x24E4FFFF",
+    "bg": "0x0A0D1AE6",
+    "card": "0x10162BE6",
+    "text": "0xF2F5FFFF",
+    "dim": "0x9AA6C4FF",
+    "scrim": "0x04060C99",
+    "selection": "0x24E4FF70"
+  },
+  "geometry": {
+    "scrim": ["0.0", "0.0", "1.0", "1.0"],
+    "frame": ["0.30", "0.10", "0.40", "0.80"],
+    "frame_inner": ["0.302", "0.102", "0.396", "0.796"],
+    "title": ["0.32", "0.118", "0.020"],
+    "rule": ["0.32", "0.145", "0.36", "0.002"],
+    "row_x": "0.315",
+    "row_y0": "0.163",
+    "row_step": "0.045",
+    "row_w": "0.370",
+    "row_h": "0.040",
+    "row_text_y_offset": "0.009",
+    "row_font": "0.014",
+    "selection_x": "0.318",
+    "selection_y_offset": "0.004",
+    "selection_w": "0.003",
+    "selection_h": "0.032",
+    "label_x": "0.328",
+    "value_x": "0.675",
+    "hint": ["0.32", "0.855", "0.011"]
+  }
+}

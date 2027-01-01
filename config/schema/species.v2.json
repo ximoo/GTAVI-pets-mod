@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "GTA-VI-PETs://config/schema/species.v2.json",
+  "schema_version": 2,
+  "title": "GTA-VI-PETs species capability matrix (config/species.json)",
+  "description": "§2.5 capability matrix. Global settings AND species capabilities; horse/cat/bird can_attack must stay false. Capability additions from asset packs may only narrow, never widen.",
+  "type": "object",
+  "required": ["schema_version", "species"],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "species": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "can_enter_interior", "allowed_ride", "can_carry_bag", "can_fetch_weapon",
+          "can_stealth_mark", "can_share_first_person_view", "can_mount",
+          "saddle_bag_slots", "can_attack", "can_wear_outfit", "recruit"
+        ],
+        "properties": {
+          "can_enter_interior": { "type": "boolean" },
+          "allowed_ride": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "enum": ["Cabin", "TruckBed"] }
+          },
+          "can_carry_bag": { "type": "boolean" },
+          "can_fetch_weapon": { "type": "boolean" },
+          "can_stealth_mark": { "type": "boolean" },
+          "can_share_first_person_view": { "type": "boolean" },
+          "can_mount": { "type": "boolean" },
+          "saddle_bag_slots": { "type": "integer", "minimum": 0, "maximum": 8 },
+          "can_attack": { "type": "boolean" },
+          "can_wear_outfit": { "type": "boolean" },
+          "recruit": { "enum": ["direct", "conditional", "subdue_and_calm"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false,
+  "x-invariants": [
+    "horse.can_attack == false (hard constraint, no attack natives permitted)",
+    "cat.can_attack == false, bird.can_attack == false",
+    "bird.can_enter_interior == false, horse.can_enter_interior == false"
+  ]
+}

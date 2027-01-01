@@ -1,0 +1,17 @@
+[package]
+name = "gta-vi-pets"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "GTA-VI-PETs standalone VISE plugin (.asi)"
+
+[lib]
+name = "gta_vi_pets"
+crate-type = ["cdylib"]
+
+[dependencies]
+pets-abi = { path = "../pets-abi" }
+pets-host = { path = "../pets-host" }
+pets-core = { path = "../pets-core" }
+pets-win = { path = "../pets-win" }

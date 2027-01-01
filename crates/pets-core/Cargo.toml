@@ -1,0 +1,13 @@
+[package]
+name = "pets-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "GTA-VI-PETs domain core: companion pet state machine, breeds, bonding, vehicle beds, looks, whistle, persistence"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+pets-abi = { path = "../pets-abi" }

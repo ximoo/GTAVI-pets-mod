@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "limits": {
+    "max_packs": 64,
+    "max_entries_per_pack": 512,
+    "max_total_entries": 4096,
+    "max_file_bytes": 1048576,
+    "max_id_len": 128,
+    "max_string_len": 256,
+    "max_species_per_entry": 8,
+    "max_constraints_depth": 8
+  }
+}
