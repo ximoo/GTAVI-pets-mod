@@ -51,6 +51,7 @@ static KEYS: Mutex<Vec<(u32, i32, u32, Option<char>)>> = Mutex::new(Vec::new());
 extern "system" {
     fn GetKeyboardState(lp_key_state: *mut u8) -> i32;
     fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+    #[link_name = "ToUnicode"]
     fn ToUnicodeW(
         w_vk: u32,
         w_scan: u32,
