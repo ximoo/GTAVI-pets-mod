@@ -86,7 +86,24 @@
         { "id": 1310, "action": "capture", "label_key": "settings_key_capture" },
         { "id": 1311, "action": "restore_defaults", "label_key": "settings_key_defaults" },
         { "id": 1312, "action": "restore_legacy_f6", "label_key": "settings_key_legacy_f6" }
-      ]
+      ],
+      "preview": {
+        "anchor_forward_x100": 320,
+        "anchor_side_x100": -110,
+        "anchor_up_x100": 0,
+        "ground_z_offset_x100": 0,
+        "spawn_heading_deg": 0,
+        "yaw_speed_deg_per_s": 45,
+        "alpha": 180,
+        "collision": 0,
+        "frozen": 1,
+        "mission_entity": 1,
+        "spawn_timeout_frames": 8,
+        "visible_frames": 600,
+        "max_attempts": 2,
+        "closest_ped_radius_x100": 1000,
+        "label_key": "settings_appearance_preview"
+      }
     }
   },
   "colors": {
@@ -119,5 +136,73 @@
     "label_x": "0.328",
     "value_x": "0.675",
     "hint": ["0.32", "0.855", "0.011"]
+  },
+  "interact_menu": {
+    "title_key": "interact_title",
+    "hint_key": "interact_hint",
+    "pet_status_fmt_key": "interact_pet_status_fmt",
+    "partner_label_keys": {
+      "lucia": "interact_partner_lucia",
+      "jason": "interact_partner_jason"
+    },
+    "row_label_keys": {
+      "summon": "interact_row_summon",
+      "follow": "interact_row_follow",
+      "stable": "interact_row_stable",
+      "play": "interact_row_play",
+      "handover_weapon": "interact_row_handover_weapon",
+      "carry_bag": "interact_row_carry_bag",
+      "contraband_bring": "interact_row_contraband_bring",
+      "rename": "interact_row_rename",
+      "outfit": "interact_row_outfit",
+      "release": "interact_row_release"
+    },
+    "partner_hashes": {
+      "lucia": "D058819F",
+      "jason": "072B3FF4"
+    },
+    "auto_open": true,
+    "native_context": {
+      "probe": false,
+      "context_key": "77"
+    },
+    "avatar": {
+      "canvas_px": "48",
+      "size": "0.040",
+      "border": "0.002",
+      "native_icon_file": "",
+      "palette": {
+        "rim": "0xFF2D7AFF",
+        "bg": "0x1A0D10E6",
+        "dog": "0xC88A55FF",
+        "cat": "0xC9C4D6FF",
+        "alligator": "0x4F8A5BFF",
+        "wildlife": "0x9A6B45FF",
+        "eye": "0x101018FF",
+        "muzzle": "0xF2E2CEFF"
+      }
+    },
+    "panel": {
+      "width": "0.255",
+      "partner_header_h": "0.054",
+      "pet_header_h": "0.050",
+      "row_h": "0.030",
+      "row_pad_x": "0.010",
+      "font": "0.0125",
+      "title_font": "0.014",
+      "hint_font": "0.011",
+      "margin": "0.012",
+      "anchor_offset_x": "0.018",
+      "anchor_offset_y": "-0.008",
+      "default_anchor_x": "0.56",
+      "default_anchor_y": "0.38",
+      "native_avoid": ["0.72", "0.12", "0.27", "0.46"],
+      "wheel_avoid": ["0.82", "0.72", "0.17", "0.26"],
+      "avoid_shift_x": "-0.285",
+      "avoid_shift_y": "0.0",
+      "focus_bar_w": "0.003",
+      "ascii_min": "32",
+      "ascii_max": "126"
+    }
   }
 }

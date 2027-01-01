@@ -85,8 +85,8 @@ pub enum LayerTransition {
     Closed,
 }
 
-/// Focus contract handed to 's 3D preview and key-capture state machines.
-/// only produces the focus/row contract; it never draws or spawns a preview entity.
+/// Focus contract handed to the 3D preview and key-capture state machines.
+/// The settings page only produces the focus/row contract; it never draws or spawns a preview entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GameUiFocus {
     None,

@@ -665,8 +665,6 @@ native_hash_table! {
     N_TASK_WANDER_STANDARD = 0xD8B095E444631F88u64;
     /// `plugin.cpp:1054` — full hash `0x8322B5196D98C143`
     N_UPDATE_RENDER_TARGET_ON_ENTITY = 0x8322B5196D98C143u64;
-    /// `attrs.cpp:65` — full hash `0x5649534543415331`
-    N_VISE_ADD_CASH = 0x5649534543415331u64;
     /// `vise/sdk/include/vise_natives.hpp` — full hash `0x564953454F424A30`
     N_VISE_CLEAR_OBJECTIVE = 0x564953454F424A30u64;
     /// `vise/sdk/include/vise_natives.hpp` — full hash `0x5649534550454431`

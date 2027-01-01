@@ -1,7 +1,9 @@
 //! Vehicle seating model for K9 companions: vehicle classes, seat candidates, truck-bed
 //! anchors and attach validation. Pure logic; the host supplies bone positions and vehicles.
 
-use crate::breeds::{PetSize, Species};
+use crate::breeds::{species_key, PetSize, Species};
+use crate::features::capability::{self, Action, CapabilityState};
+use crate::features::clearance;
 
 /// Vehicle classes we distinguish when seating the companion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -201,16 +203,106 @@ pub fn classify_from_probe(p: &BoneProbe) -> (VehicleClass, bool) {
     (VehicleClass::Other, false)
 }
 
-/// Whether the cargo bed may carry this companion.
-///
-/// Every species/size is allowed into a cargo bed once the class and `AllowTruckBed` agree:
-/// `PetSize` has no medium bucket, so most medium and large dogs would otherwise be barred
-/// from the bed even though the user asked for pickups and trucks to carry dogs there.
-pub fn bed_allowed(class: VehicleClass, open_bed: bool, allow_truck_bed: bool, species: Species, _size: PetSize) -> bool {
+/// Capability-matrix zone name for a vehicle seat candidate (no species branching).
+pub fn ride_zone(class: VehicleClass, seat: SeatKind) -> Option<&'static str> {
+    match seat {
+        SeatKind::Bed if class.has_bed() => Some("TruckBed"),
+        SeatKind::Front | SeatKind::Back
+            if !matches!(class, VehicleClass::Boat | VehicleClass::Helicopter | VehicleClass::Plane) =>
+        {
+            Some("Cabin")
+        }
+        SeatKind::Deck => Some("Deck"),
+        _ => None,
+    }
+}
+
+/// Data-driven seat check through `capability::allow`, emitting the design log line.
+pub fn ride_decision<S: CapabilityState + ?Sized>(
+    state: &S,
+    species: &str,
+    class: VehicleClass,
+    seat: SeatKind,
+    logs: &mut Vec<String>,
+) -> bool {
+    let Some(zone) = ride_zone(class, seat) else {
+        logs.push(format!("capability: denied species={species} action=ride reason=ride_not_allowed"));
+        return false;
+    };
+    let decision = capability::allow(state, species, Action::Ride(zone));
+    logs.push(clearance::capability_log(&decision, species, Action::Ride(zone)));
+    decision.allowed
+}
+
+/// Ordered seat candidates gated by the capability matrix **before** any clearance probe.
+/// Species with an empty `allowed_ride` (e.g. rides as a mount) never reach occupant landings.
+pub fn seat_candidates_for<S: CapabilityState + ?Sized>(
+    state: &S,
+    species: &str,
+    class: VehicleClass,
+    auto: bool,
+    legacy_seat: i32,
+    open_bed: bool,
+    allow_truck_bed: bool,
+    logs: &mut Vec<String>,
+) -> Vec<SeatKind> {
+    let can_bed = open_bed && allow_truck_bed
+        && ride_decision(state, species, class, SeatKind::Bed, logs);
+    let ordered = seat_candidates(class, auto, legacy_seat, open_bed, can_bed);
+    let mut out = Vec::new();
+    for seat in ordered {
+        if ride_decision(state, species, class, seat, logs) && !out.contains(&seat) {
+            out.push(seat);
+        }
+    }
+    out
+}
+
+/// Seat candidates gated by the single process-wide disk-loaded capability table.
+pub fn seat_candidates_for_active(
+    species: &str,
+    class: VehicleClass,
+    auto: bool,
+    legacy_seat: i32,
+    open_bed: bool,
+    allow_truck_bed: bool,
+    logs: &mut Vec<String>,
+) -> Vec<SeatKind> {
+    seat_candidates_for(
+        &crate::state::active_capabilities(),
+        species,
+        class,
+        auto,
+        legacy_seat,
+        open_bed,
+        allow_truck_bed,
+        logs,
+    )
+}
+
+/// Whether the cargo bed may carry this companion, read from a supplied capability state
+/// (pickup-bed exception: `allowed_ride` contains `TruckBed`).
+pub fn bed_allowed_with<S: CapabilityState + ?Sized>(
+    state: &S,
+    class: VehicleClass,
+    open_bed: bool,
+    allow_truck_bed: bool,
+    species: Species,
+    _size: PetSize,
+) -> bool {
     if !class.has_bed() || !open_bed || !allow_truck_bed {
         return false;
     }
-    matches!(species, Species::Cat | Species::Dog | Species::Alligator | Species::Wildlife)
+    let mut logs = Vec::new();
+    let ok = ride_decision(state, species_key(species), class, SeatKind::Bed, &mut logs);
+    clearance::emit_logs(&logs);
+    ok
+}
+
+/// Whether the cargo bed may carry this companion, consumed from the single shared
+/// `config/species.json` table (never rebuilt per call).
+pub fn bed_allowed(class: VehicleClass, open_bed: bool, allow_truck_bed: bool, species: Species, size: PetSize) -> bool {
+    bed_allowed_with(&crate::state::active_capabilities(), class, open_bed, allow_truck_bed, species, size)
 }
 
 /// Ordered seat candidates for a vehicle. When `auto` is false, the legacy seat setting is tried
@@ -350,6 +442,7 @@ pub const CLASS_RECHECK_MS: u32 = 2000;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::capability::CapabilityTable;
 
     #[test]
     fn class_keys_round_trip() {
@@ -636,5 +729,90 @@ mod tests {
     #[test]
     fn cadence_constants_are_sane() {
         assert_eq!(CLASS_RECHECK_MS, 2000);
+    }
+
+    #[test]
+    fn bed_allowed_uses_capability_matrix_with_bird_and_horse() {
+        // Bird: pickup bed exception, Cabin forbidden.
+        assert!(bed_allowed(VehicleClass::Pickup, true, true, Species::Dog, PetSize::Small));
+        assert!(!bed_allowed(VehicleClass::Sedan, true, true, Species::Dog, PetSize::Small));
+        let caps = CapabilityTable::embedded();
+        let mut logs = Vec::new();
+        assert!(ride_decision(&caps, "bird", VehicleClass::Pickup, SeatKind::Bed, &mut logs));
+        assert!(!ride_decision(&caps, "bird", VehicleClass::Pickup, SeatKind::Front, &mut logs));
+        assert!(!ride_decision(&caps, "horse", VehicleClass::Pickup, SeatKind::Bed, &mut logs));
+        assert!(logs.contains(&"capability: allowed species=bird action=ride zone=TruckBed".to_string()));
+        assert!(logs.contains(&"capability: denied species=bird action=ride reason=ride_not_allowed".to_string()));
+        assert!(logs.contains(&"capability: denied species=horse action=ride reason=ride_not_allowed".to_string()));
+    }
+
+    #[test]
+    fn seat_candidates_for_gates_by_capability_before_clearance() {
+        let caps = CapabilityTable::embedded();
+        let mut logs = Vec::new();
+        let bird = seat_candidates_for(&caps, "bird", VehicleClass::Pickup, true, 2, true, true, &mut logs);
+        assert_eq!(bird, vec![SeatKind::Bed]);
+        assert_eq!(logs[0], "capability: allowed species=bird action=ride zone=TruckBed");
+        assert!(logs.iter().any(|l| l.starts_with("capability: denied species=bird action=ride")));
+
+        let mut logs = Vec::new();
+        let dog = seat_candidates_for(&caps, "dog", VehicleClass::Pickup, true, 2, true, true, &mut logs);
+        assert_eq!(dog, vec![SeatKind::Bed, SeatKind::Front, SeatKind::Back]);
+
+        let mut logs = Vec::new();
+        let horse = seat_candidates_for(&caps, "horse", VehicleClass::Pickup, true, 2, true, true, &mut logs);
+        assert!(horse.is_empty(), "mount species never takes vehicle occupant landings");
+    }
+
+    #[test]
+    fn config_override_changes_ride_candidates() {
+        let mut caps = CapabilityTable::embedded();
+        caps.species.get_mut("bird").unwrap().allowed_ride = vec!["Cabin".into()];
+        let mut logs = Vec::new();
+        assert_eq!(
+            seat_candidates_for(&caps, "bird", VehicleClass::Pickup, true, 2, true, true, &mut logs),
+            vec![SeatKind::Back, SeatKind::Front]
+        );
+        assert!(logs.iter().any(|l| l == "capability: allowed species=bird action=ride zone=Cabin"));
+    }
+
+    #[test]
+    fn disk_config_table_changes_bed_allowed_behavior() {
+        let dir = std::env::temp_dir().join(format!("pets-bed-{}", std::process::id()));
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&config_dir).expect("temp config dir");
+        let embedded = CapabilityTable::embedded();
+        assert!(bed_allowed_with(&embedded, VehicleClass::Pickup, true, true, Species::Cat, PetSize::Small));
+
+        let mut narrowed = embedded.clone();
+        narrowed.species.get_mut("cat").unwrap().allowed_ride = vec!["Cabin".into()];
+        let json = format!(
+            "{{\"schema_version\":2,\"species\":{{{}}}}}",
+            narrowed.species.iter().map(|(name, row)| format!(
+                "\"{name}\":{{\"can_enter_interior\":{},\"allowed_ride\":[{}],\"can_carry_bag\":{},\"can_fetch_weapon\":{},\"can_stealth_mark\":{},\"can_share_first_person_view\":{},\"can_mount\":{},\"saddle_bag_slots\":{},\"can_attack\":{},\"can_wear_outfit\":{},\"recruit\":\"{}\"}}",
+                row.can_enter_interior,
+                row.allowed_ride.iter().map(|z| format!("\"{z}\"")).collect::<Vec<_>>().join(","),
+                row.can_carry_bag, row.can_fetch_weapon, row.can_stealth_mark,
+                row.can_share_first_person_view, row.can_mount, row.saddle_bag_slots,
+                row.can_attack, row.can_wear_outfit, row.recruit,
+            )).collect::<Vec<_>>().join(",")
+        );
+        std::fs::write(config_dir.join("species.json"), json).expect("write species config");
+        let disk = crate::state::load_capabilities_from(&dir).expect("load species config");
+        assert_eq!(disk, narrowed);
+        assert!(!bed_allowed_with(&disk, VehicleClass::Pickup, true, true, Species::Cat, PetSize::Small));
+        assert!(bed_allowed_with(&disk, VehicleClass::Pickup, true, true, Species::Dog, PetSize::Small));
+        let mut narrowed_logs = Vec::new();
+        assert_eq!(
+            seat_candidates_for(&disk, "cat", VehicleClass::Pickup, true, 2, true, true, &mut narrowed_logs),
+            vec![SeatKind::Back, SeatKind::Front]
+        );
+        assert_eq!(
+            seat_candidates_for_active("cat", VehicleClass::Pickup, true, 2, true, true, &mut Vec::new()),
+            seat_candidates_for(&crate::state::active_capabilities(), "cat",
+                VehicleClass::Pickup, true, 2, true, true, &mut Vec::new())
+        );
+        let _ = std::fs::remove_file(config_dir.join("species.json"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,1 +1,230 @@
-{"author":"GTA-VI-PETs","content_hash":"sha256:9bf474a881faf863c0e1f8474bdf077e3593c989622087275732ff8eae818515","entries":[{"asset_path":null,"constraints":{"t14_verified":false},"display_key":"asset.pets.anim.bird.fly_to_coord","enabled":true,"id":"pets.anim.bird.fly_to_coord","kind":"anim","native_refs":{"anim_hash":"0x6258DFBD29303D2A"},"source":"native","species":["bird"]},{"asset_path":null,"constraints":{"t14_verified":false},"display_key":"asset.pets.anim.bird.fly_circle","enabled":true,"id":"pets.anim.bird.fly_circle","kind":"anim","native_refs":{"anim_hash":"0x404713338D66876C"},"source":"native","species":["bird"]},{"asset_path":null,"constraints":{"t14_verified":false},"display_key":"asset.pets.anim.bird.fly_away","enabled":true,"id":"pets.anim.bird.fly_away","kind":"anim","native_refs":{"anim_hash":"0xA5C3D6831795AC84"},"source":"native","species":["bird"]}],"min_mod_version":"0.1.0","pack_id":"pets.embedded.anims","schema_version":1,"version":"0.1.0"}
+{
+  "author": "GTA-VI-PETs",
+  "content_hash": "sha256:4021720ab4a907b3e64c52f1578359be6a92fe7cd0cddcdd11c25dfbc57c1260",
+  "entries": [
+    {
+      "asset_path": null,
+      "constraints": { "t14_verified": false },
+      "display_key": "asset.pets.anim.bird.fly_to_coord",
+      "enabled": true,
+      "id": "pets.anim.bird.fly_to_coord",
+      "kind": "anim",
+      "native_refs": { "anim_hash": "0x6258DFBD29303D2A" },
+      "source": "native",
+      "species": ["bird"]
+    },
+    {
+      "asset_path": null,
+      "constraints": {
+        "role": "play_set",
+        "t3_verified": false,
+        "hash_source": "dispatch_native",
+        "native_symbol": "TASK::PLAY_ENTITY_SCRIPTED_ANIM",
+        "tuning": {
+          "needs_max": 100,
+          "hunger_decay_milli_per_s": 12,
+          "affection_decay_milli_per_s": 4,
+          "energy_regen_milli_per_s": 18,
+          "energy_decay_milli_per_s": 25,
+          "mood_hungry_below": 35,
+          "mood_lonely_below": 30,
+          "mood_tired_below": 20,
+          "mood_playful_affection_above": 65,
+          "mood_playful_energy_above": 55,
+          "bond_xp_curve": [20, 50, 90, 140],
+          "bond_level_max": 4,
+          "interact_affection_x10": 50,
+          "feed_hunger_x10": 350,
+          "trait_follow_x100": {
+            "clingy": 65,
+            "bold": 110,
+            "gluttonous": 100,
+            "curious": 125
+          },
+          "trait_reaction_ms": {
+            "clingy": 180,
+            "bold": 90,
+            "gluttonous": 220,
+            "curious": 140
+          },
+          "trait_hunger_milli": {
+            "clingy": 100,
+            "bold": 100,
+            "gluttonous": 160,
+            "curious": 90
+          },
+          "outfit_category_play": "Collar",
+          "outfit_category_scene": "Vest",
+          "outfit_category_daily": "Harness"
+        },
+        "actions": {
+          "pets.anim.play.chase": {
+            "kind": "chase",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_FOLLOW_TO_OFFSET_OF_ENTITY",
+            "anim_hash": "0xCA847381CFB51BD1",
+            "required_capability": "",
+            "audio_key": "pets.audio.play.chase",
+            "xp": 6,
+            "affection_x10": 30,
+            "energy_cost_x10": 40,
+            "duration_ms": 1800,
+            "weight_clingy": 4,
+            "weight_bold": 3,
+            "weight_gluttonous": 2,
+            "weight_curious": 3,
+            "mood_bonus_playful": 3
+          },
+          "pets.anim.play.jump": {
+            "kind": "jump",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_JUMP",
+            "anim_hash": "0xFB1F984EF51BF79E",
+            "required_capability": "",
+            "audio_key": "pets.audio.play.jump",
+            "xp": 8,
+            "affection_x10": 35,
+            "energy_cost_x10": 60,
+            "duration_ms": 1200,
+            "weight_clingy": 2,
+            "weight_bold": 4,
+            "weight_gluttonous": 1,
+            "weight_curious": 3,
+            "mood_bonus_playful": 4
+          },
+          "pets.anim.play.sit": {
+            "kind": "sit",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_PAUSE",
+            "anim_hash": "0x4F356FBD18C5D992",
+            "required_capability": "",
+            "audio_key": "pets.audio.play.sit",
+            "xp": 4,
+            "affection_x10": 25,
+            "energy_cost_x10": 10,
+            "duration_ms": 1500,
+            "weight_clingy": 4,
+            "weight_bold": 2,
+            "weight_gluttonous": 3,
+            "weight_curious": 1,
+            "mood_bonus_tired": 4
+          },
+          "pets.anim.play.sniff": {
+            "kind": "sniff",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_REACT",
+            "anim_hash": "0x6DF1E48F3B3CD3CE",
+            "required_capability": "",
+            "audio_key": "pets.audio.play.sniff",
+            "xp": 5,
+            "affection_x10": 20,
+            "energy_cost_x10": 15,
+            "duration_ms": 2000,
+            "weight_clingy": 1,
+            "weight_bold": 2,
+            "weight_gluttonous": 4,
+            "weight_curious": 5,
+            "mood_bonus_hungry": 4
+          },
+          "pets.anim.play.fetch": {
+            "kind": "fetch",
+            "t3_verified": false,
+            "t4_verified": false,
+            "native_symbol": "TASK::PLAY_ENTITY_SCRIPTED_ANIM",
+            "anim_hash": "0xB818030E885E113A",
+            "required_capability": "fetch_weapon",
+            "audio_key": "pets.audio.play.fetch",
+            "xp": 10,
+            "affection_x10": 45,
+            "energy_cost_x10": 70,
+            "duration_ms": 2600,
+            "weight_clingy": 3,
+            "weight_bold": 4,
+            "weight_gluttonous": 2,
+            "weight_curious": 3,
+            "mood_bonus_playful": 3
+          }
+        },
+        "tricks": {
+          "pets.anim.trick.spin": {
+            "trick": "spin",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_TURN_PED_TO_FACE_COORD",
+            "anim_hash": "0xF53C7A8EE2256CF5",
+            "audio_key": "pets.audio.play.jump",
+            "xp": 5,
+            "affection_x10": 25,
+            "energy_cost_x10": 30,
+            "weight_clingy": 2,
+            "weight_bold": 3,
+            "weight_gluttonous": 1,
+            "weight_curious": 4
+          },
+          "pets.anim.trick.roll": {
+            "trick": "roll",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_EVASIVE_ANIM",
+            "anim_hash": "0xE43164F7A0DD6D91",
+            "audio_key": "pets.audio.play.jump",
+            "xp": 6,
+            "affection_x10": 28,
+            "energy_cost_x10": 35,
+            "weight_clingy": 2,
+            "weight_bold": 4,
+            "weight_gluttonous": 1,
+            "weight_curious": 3
+          },
+          "pets.anim.trick.bark": {
+            "trick": "bark",
+            "t3_verified": false,
+            "native_symbol": "TASK::TASK_ANIMAL_ALERTED",
+            "anim_hash": "0xD0373A9A68626CC8",
+            "audio_key": "pets.audio.bark",
+            "xp": 3,
+            "affection_x10": 10,
+            "energy_cost_x10": 10,
+            "weight_clingy": 2,
+            "weight_bold": 5,
+            "weight_gluttonous": 1,
+            "weight_curious": 2
+          }
+        }
+      },
+      "display_key": "asset.pets.anim.play.set",
+      "enabled": true,
+      "id": "pets.anim.play.set",
+      "kind": "anim",
+      "native_refs": { "anim_hash": "0xB818030E885E113A" },
+      "source": "native",
+      "species": ["dog", "cat", "bird", "horse", "alligator", "wildlife"]
+    },
+    {
+      "asset_path": null,
+      "constraints": {
+        "role": "scene_set",
+        "t3_verified": false,
+        "hash_source": "dispatch_native",
+        "reactions": {
+          "enter_vehicle": { "anim_hash": "0xCA847381CFB51BD1", "audio_key": "pets.audio.play.chase" },
+          "exit_vehicle": { "anim_hash": "0xFB1F984EF51BF79E", "audio_key": "pets.audio.play.jump" },
+          "enter_interior": { "anim_hash": "0x4F356FBD18C5D992", "audio_key": "pets.audio.play.sit" },
+          "gunshot": { "anim_hash": "0xD0373A9A68626CC8", "audio_key": "pets.audio.bark" },
+          "explosion": { "anim_hash": "0xE43164F7A0DD6D91", "audio_key": "pets.audio.whimper" },
+          "other_dog": { "anim_hash": "0x6DF1E48F3B3CD3CE", "audio_key": "pets.audio.bark" },
+          "shop_pass": { "anim_hash": "0x6DF1E48F3B3CD3CE", "audio_key": "pets.audio.play.sniff" }
+        }
+      },
+      "display_key": "asset.pets.anim.scene.set",
+      "enabled": true,
+      "id": "pets.anim.scene.set",
+      "kind": "anim",
+      "native_refs": { "anim_hash": "0x6DF1E48F3B3CD3CE" },
+      "source": "native",
+      "species": ["dog", "cat", "bird", "horse", "alligator", "wildlife"]
+    }
+  ],
+  "min_mod_version": "0.1.0",
+  "pack_id": "pets.embedded.anims",
+  "schema_version": 1,
+  "version": "0.1.0"
+}

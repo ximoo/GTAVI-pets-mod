@@ -200,7 +200,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("tutorial_predator", "Petin yakındaki tehlikeyi sezip seni uyaracak.", "Your pet senses danger nearby and will warn you.", "宠物察觉到附近有危险，会向你预警。"),
     ("tutorial_fetch", "Petin oturmadığında avladığın hayvanları senin için işaretler.", "Your pet marks hunted animals for you while not sitting.", "宠物会为你标记猎物（坐下时不标记）。"),
     ("tutorial_tracking", "Petin hayvanları senden daha hızlı izleyebilir.", "Your pet can track animals faster than you.", "宠物能比你更快追踪猎物。"),
- // Standalone VISE pause-menu settings page ( data-driven UI strings).
+// Standalone VISE pause-menu settings page (data-driven UI strings).
     ("settings_title", "GTA-VI-PETs · Evcil Hayvan Ayarları", "GTA-VI-PETs · Pet Settings", "GTA-VI-PETs · 宠物设置"),
     ("settings_hint", "↑↓ Seç   ←→ / A Ayarla   Esc / B Geri", "Up/Down select   Left/Right / A adjust   Esc / B back", "↑↓ 选择   ←→ / A 调整   Esc / B 返回"),
     ("settings_on", "Açık", "ON", "已启用"),
@@ -219,7 +219,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("settings_row_11", "Işınlanma mesafesi", "Teleport distance", "瞬移距离"),
     ("settings_row_12", "Durum", "Status", "状态"),
     ("settings_row_13", "Görünüm", "Look", "外观"),
- // Native GameUI 3-tab settings page (; labels referenced by config/ui_layout.json).
+// Native GameUI 3-tab settings page (keys referenced by config/ui_layout.json).
     ("settings_gameui_title", "GTA-VI-PETs · Ayarlar", "GTA-VI-PETs · Settings", "GTA-VI-PETs · 原生设置"),
     ("settings_gameui_status", "Durum: %s · %s", "Status: %s · %s", "状态：%s · %s"),
     ("settings_gameui_enabled", "Etkin", "Enabled", "已启用"),
@@ -235,6 +235,8 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("settings_roster_slot_0", "Yoldaş %s", "Companion %s", "档案 %s"),
     ("settings_roster_slot_1", "Yoldaş %s", "Companion %s", "档案 %s"),
     ("settings_roster_slot_2", "Yoldaş %s", "Companion %s", "档案 %s"),
+    ("settings_roster_state_active", "Aktif", "Active", "随行"),
+    ("settings_roster_state_stabled", "Barınakta", "Stabled", "收进窝"),
     ("settings_roster_act_active", "Aktif yap", "Set active", "设为随行"),
     ("settings_roster_act_summon", "Çağır", "Summon", "召唤"),
     ("settings_roster_act_follow", "Takip et", "Follow", "跟随"),
@@ -251,6 +253,21 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("settings_key_capture", "Tuş ata", "Rebind key", "改键捕获"),
     ("settings_key_defaults", "Varsayılan tuşlar", "Restore defaults", "恢复默认键位"),
     ("settings_key_legacy_f6", "F6 paneli", "F6 panel", "恢复 F6 面板"),
+    ("interact_title", "İkili etkileşim", "Partner interaction", "双主角互动"),
+    ("interact_hint", "↑↓ Seç   Enter Onay   Esc Kapat", "↑↓ Select   Enter Confirm   Esc Close", "↑↓ 选择   Enter 确认   Esc 关闭"),
+    ("interact_partner_lucia", "Lucia", "Lucia", "露西娅"),
+    ("interact_partner_jason", "Jason", "Jason", "杰森"),
+    ("interact_pet_status_fmt", "Bağ seviyesi %s", "Bond level %s", "羁绊等级 %s"),
+    ("interact_row_summon", "Çağır / bırak", "Summon / dismiss", "召唤 / 解散"),
+    ("interact_row_follow", "Takip et", "Follow", "跟随"),
+    ("interact_row_stable", "Barınağa al", "Send to kennel", "收进窝"),
+    ("interact_row_play", "Sev / oyna", "Pet / play", "抚摸 · 玩乐"),
+    ("interact_row_handover_weapon", "Silahı uzat", "Hand over weapon", "递枪"),
+    ("interact_row_carry_bag", "Çanta taşı", "Carry bag", "拿包"),
+    ("interact_row_contraband_bring", "Eşyayı getir", "Bring contraband", "带回可销赃物"),
+    ("interact_row_rename", "Adı değiştir", "Rename", "改名"),
+    ("interact_row_outfit", "Görünüm", "Outfit preview", "外观与换装"),
+    ("interact_row_release", "Serbest bırak", "Release", "放生（解散）"),
 ];
 
 /// `cp::tr`: returns the translated string for `key`, or `key` itself when it is unknown.
@@ -368,7 +385,7 @@ mod tests {
         for &(k, tr, en, zh) in TABLE {
             assert!(!k.is_empty() && !tr.is_empty() && !en.is_empty() && !zh.is_empty(), "{k}");
         }
-        assert_eq!(n, 206);
+        assert_eq!(n, 223);
     }
 
     #[test]
@@ -384,6 +401,16 @@ mod tests {
                 en.matches("%s").count(),
                 "{k}: %s placeholder count differs"
             );
+        }
+    }
+
+    #[test]
+    fn gameui_status_and_roster_slot_placeholders_match_their_rendering() {
+        for lang in [Language::Tr, Language::En, Language::Zh] {
+            assert_eq!(tr(lang, "settings_gameui_status").matches("%s").count(), 2);
+            for key in ["settings_roster_slot_0", "settings_roster_slot_1", "settings_roster_slot_2"] {
+                assert_eq!(tr(lang, key).matches("%s").count(), 1, "{key}");
+            }
         }
     }
 

@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "semantics": "carry_back_and_fence_escort",
+  "contraband": {
+    "items_confirmed": false,
+    "model_hashes": [],
+    "item_keys": [],
+    "require_carriable": true
+  },
+  "probe": {
+    "pickup_distance_cm": 300,
+    "escort_close_cm": 500,
+    "hint_refresh_ms": 1500,
+    "escort_alert_radius_cm": 2500,
+    "max_carried_items": 1
+  },
+  "fences": {
+    "coordinates_confirmed": false,
+    "entries": []
+  },
+  "text_keys": {
+    "carried_hint": "fence.carried_hint",
+    "no_item": "fence.no_item",
+    "escort": "fence.escort",
+    "no_fence": "fence.no_fence"
+  },
+  "locales": {
+    "zh": {
+      "fence.carried_hint": "已带回可销赃物，前往 %s 交易",
+      "fence.no_item": "没有可带回的物品",
+      "fence.escort": "正在护送，请按游戏原生流程交易",
+      "fence.no_fence": "暂未确认附近销赃点"
+    },
+    "en": {
+      "fence.carried_hint": "Contraband carried back; travel to %s to sell it",
+      "fence.no_item": "Nothing to bring back",
+      "fence.escort": "Escorting; complete the sale through the native menu",
+      "fence.no_fence": "No confirmed fence location available"
+    },
+    "tr": {
+      "fence.carried_hint": "Eşya geri getirildi; satmak için %s konumuna git",
+      "fence.no_item": "Geri getirilecek eşya yok",
+      "fence.escort": "Eşlik ediliyor; satışı oyunun kendi menüsünden yap",
+      "fence.no_fence": "Doğrulanmış satış noktası yok"
+    }
+  },
+  "display": {
+    "blip_sprite": 0,
+    "marker_type": 0,
+    "marker_id": 0
+  },
+  "native_plan": {
+    "signature_confirmed": false,
+    "blip_calls": [
+      "MAP::BLIP_ADD_FOR_COORDS",
+      "MAP::SET_BLIP_COORDS"
+    ],
+    "marker_calls": [
+      "GRAPHICS::_CREATE_MARKER"
+    ],
+    "clear_calls": [
+      "MAP::REMOVE_BLIP",
+      "GRAPHICS::_REMOVE_MARKER"
+    ]
+  }
+}

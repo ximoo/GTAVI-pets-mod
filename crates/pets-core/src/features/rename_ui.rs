@@ -17,7 +17,8 @@ pub enum RenameUiEvent {
     PassThrough,
     /// Editing, key swallowed (including repeat / key-up / non-editing keys).
     Swallowed,
-    /// Draft rejected by `sanitize_name`; stay in editing mode.
+    /// Draft rejected by the canonical archive-safe validator (`sanitize_reason`);
+    /// stay in editing mode.
     Invalid,
     /// Valid name committed; caller runs the rename transaction for `uid`.
     Commit { uid: String, name: String, log: String },
@@ -84,7 +85,7 @@ impl RenameUi {
         }
     }
 
-    /// Builds the editor HUD lines from existing i18n keys (`prompt_rename`, `name`, `menu_hint`).
+    /// Builds the editor HUD lines from existing i18n keys (`prompt_rename`, `name`, `settings_hint`).
     pub fn view(&self, lang: Language) -> RenameEditorView {
         let draft = self.state.draft().unwrap_or_default();
         let caret = self.state.caret();
@@ -101,7 +102,7 @@ impl RenameUi {
         RenameEditorView {
             title: format!("{}: {}", tr(lang, "name"), tr(lang, "prompt_rename")),
             draft_with_caret: out,
-            hint: tr(lang, "menu_hint").to_string(),
+            hint: tr(lang, "settings_hint").to_string(),
             invalid: self.state.invalid,
         }
     }
@@ -113,8 +114,10 @@ impl RenameUi {
 }
 
 /// `text_set` / `text_key` update log line after a successful commit.
+///
+/// The native `text_key` call computes its own hash, so no hash value is logged here.
 pub fn log_text_key(name: &str) -> String {
-    let line = format!("gameui: text_key hash=rename name={name}");
+    let line = format!("gameui: text_key updated name={name}");
     log(&line);
     line
 }
@@ -122,7 +125,8 @@ pub fn log_text_key(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{VK_ESCAPE, VK_F6, VK_PAD_B, VK_SPACE};
+    use crate::features::rename::{RenamePhase, RenameState};
+    use crate::input::{VK_ESCAPE, VK_F6, VK_PAD_B, VK_RETURN, VK_SPACE};
 
     #[test]
     fn editing_consumes_all_keys_and_cancel_keeps_origin() {
@@ -150,5 +154,77 @@ mod tests {
         assert_eq!(v.draft_with_caret, "小黑|");
         assert!(v.title.contains("改名"));
         assert_eq!(ui.on_key(VK_F6, None, true, false), RenameUiEvent::Swallowed);
+    }
+
+    #[test]
+    fn json_unsafe_commit_returns_invalid_without_commit_event_or_log() {
+        let mut ui = RenameUi {
+            state: RenameState {
+                phase: RenamePhase::Editing {
+                    target_uid: "uid-8".into(),
+                    draft: "阿柴\"x".into(),
+                    caret: 5,
+                    origin: RenameOrigin::L2Roster,
+                },
+                invalid: false,
+                origin_name: "阿柴".into(),
+            },
+        };
+        assert_eq!(ui.on_key(VK_RETURN, None, true, false), RenameUiEvent::Invalid);
+        assert!(ui.editing());
+        assert!(ui.state.invalid);
+        assert_eq!(ui.view(Language::Zh).hint, tr(Language::Zh, "settings_hint"));
+    }
+
+    #[test]
+    fn typing_archive_chars_never_reaches_commit() {
+        let mut ui = RenameUi::new();
+        ui.begin(RenameOrigin::Menu, "uid-9", "阿柴");
+        for ch in ['"', '\\', '='] {
+            assert_eq!(ui.on_key(VK_SPACE, Some(ch), true, false), RenameUiEvent::Swallowed);
+        }
+        for ch in ['小', '黑'] {
+            assert_eq!(ui.on_key(VK_SPACE, Some(ch), true, false), RenameUiEvent::Swallowed);
+        }
+        assert_eq!(ui.text_set_value(), "阿柴小黑");
+        match ui.on_key(VK_RETURN, None, true, false) {
+            RenameUiEvent::Commit { uid, name, log } => {
+                assert_eq!(uid, "uid-9");
+                assert_eq!(name, "阿柴小黑");
+                assert_eq!(log, "rename: uid=uid-9 \"阿柴\" -> \"阿柴小黑\"");
+            }
+            other => panic!("expected Commit, got {other:?}"),
+        }
+        assert!(!ui.editing());
+    }
+
+    #[test]
+    fn view_hint_is_neutral_and_text_key_log_has_no_fake_hash() {
+        let mut ui = RenameUi::new();
+        ui.begin(RenameOrigin::Menu, "uid-10", "阿柴");
+        for lang in [Language::Zh, Language::En, Language::Tr] {
+            let view = ui.view(lang);
+            assert_eq!(view.hint, tr(lang, "settings_hint"));
+            assert_ne!(view.hint, tr(lang, "menu_hint"));
+            assert!(!view.hint.contains("F6"));
+        }
+        let line = log_text_key("小黑");
+        assert_eq!(line, "gameui: text_key updated name=小黑");
+        assert!(!line.contains("hash="));
+    }
+
+    #[test]
+    fn cancel_event_never_carries_commit_log() {
+        let mut ui = RenameUi::new();
+        ui.begin(RenameOrigin::L1Roster, "uid-11", "阿柴");
+        assert_eq!(ui.on_key(VK_SPACE, Some('"'), true, false), RenameUiEvent::Swallowed);
+        match ui.on_key(VK_ESCAPE, None, true, false) {
+            RenameUiEvent::Cancel { uid, log } => {
+                assert_eq!(uid, "uid-11");
+                assert!(log.contains("cancelled"), "{log}");
+                assert!(!log.starts_with("rename: uid="));
+            }
+            other => panic!("expected Cancel, got {other:?}"),
+        }
     }
 }

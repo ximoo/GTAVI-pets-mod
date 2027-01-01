@@ -95,6 +95,49 @@ pub trait TelemetryPort {
     fn counter(&self, event_name: &str) -> u64;
 }
 
+/// Which declared `PAD::*` query a gamepad poll asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadQuery {
+    Pressed,
+    JustPressed,
+    JustReleased,
+    Released,
+    Normal,
+    Value,
+    HowLongAgo,
+}
+
+impl GamepadQuery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GamepadQuery::Pressed => "pressed",
+            GamepadQuery::JustPressed => "just_pressed",
+            GamepadQuery::JustReleased => "just_released",
+            GamepadQuery::Released => "released",
+            GamepadQuery::Normal => "normal",
+            GamepadQuery::Value => "value",
+            GamepadQuery::HowLongAgo => "how_long_ago",
+        }
+    }
+}
+
+/// Gamepad state polling over `PAD::*` natives, called only on the script tick.
+///
+/// VISE exposes no independent gamepad callback; the host adapter implements this port
+/// by invoking named `pets_abi::natives::PAD::*` symbols with candidate cells declared in
+/// `config/gamepad.json`. When `signature_confirmed` is false every query returns `None`
+/// and no native is invoked (no fabricated input).
+pub trait GamepadPort {
+    /// Result of `PAD::IS_USING_KEYBOARD_AND_MOUSE`.
+    fn using_keyboard_and_mouse(&self) -> Option<bool>;
+    /// Poll one declared button with one of the `PAD::IS_CONTROL_*` / `GET_CONTROL_*` queries.
+    fn control(&self, button: &str, query: GamepadQuery) -> Option<bool>;
+    /// Normalized left-stick axis in `-1.0..=1.0`.
+    fn axis(&self, axis: &str) -> Option<f32>;
+    /// Sync the native prompt icon via `HUD::_UI_PROMPT_SET_CONTROL_ACTION`.
+    fn set_prompt_action(&self, button: &str, action_key: &str) -> bool;
+}
+
 /// Port bundle injected into [`crate::api::PetsEngine`] at the composition root.
 ///
 /// `None` means the corresponding adapter has not been wired yet; the engine never

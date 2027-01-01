@@ -636,8 +636,12 @@ pub fn consume_layer(ev: KeyEvent, layers: &LayerState, keymap: &KeyMap) -> Opti
             ConsumeLayer::InteractMenu => true,
             // Coexist keys (E / PadX or rebound coexist actions) are never consumed here:
             // only `coexist_consume` on the script tick may claim them after a qualifying hold.
-            ConsumeLayer::L0 => keymap.action_for_vk(ev.vk).is_some_and(|a| {
-                a.is_l0() && !a.is_coexist() && keymap.vk(a) == Some(ev.vk)
+            // Compare both keyboard `b.vk` and gamepad `b.pad` so a padded binding resolves
+            // through the exact same single-consumption priority as its keyboard half.
+            ConsumeLayer::L0 => Action::ALL.iter().copied().any(|a| {
+                a.is_l0()
+                    && !a.is_coexist()
+                    && keymap.binding(a).is_some_and(|b| b.vk == ev.vk || b.pad == ev.vk)
             }),
         };
         if eligible {
@@ -834,6 +838,18 @@ impl Input {
             }
         }
         best
+    }
+
+    /// Clear held state for pad VKs after disconnect, pause, focus loss or pad-up edge so a
+    /// gamepad hold timer cannot survive across an input interruption.
+    pub fn clear_pad(&mut self, pad_vks: &[i32]) {
+        for (vk, k) in &mut self.keys {
+            if pad_vks.contains(vk) {
+                k.down = false;
+                k.pressed_at = 0;
+                k.down_since = 0;
+            }
+        }
     }
 
     /// `input_discard`: drop presses recorded while the panel or phone app owned the keyboard.

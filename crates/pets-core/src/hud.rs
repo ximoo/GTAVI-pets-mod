@@ -115,6 +115,20 @@ impl HudState {
     }
 }
 
+/// F7 feedback hook: writes a translated companion status into the secondary status line
+/// without adding fields to the frozen `HudState` layout. Urgent higher-priority status labels
+/// are preserved unless `allow_override` is true. Returns true when the label changed.
+pub fn hud_apply_companion_feedback(hud: &mut HudState, label: &str, allow_override: bool) -> bool {
+    if !allow_override && !hud.status_label.is_empty() {
+        return false;
+    }
+    if hud.status_label == label {
+        return false;
+    }
+    hud.status_label = label.to_owned();
+    true
+}
+
 /// `cp::kHudFlashMs`: a chip shows its word this long after it changed.
 pub const K_HUD_FLASH_MS: u32 = 2200;
 /// `cp::kHudHitMs`: the health bar stays this long after a hit.
@@ -653,5 +667,17 @@ mod tests {
         // Scaling unit rounds and shifts.
         let scaled = hud_place(0, 1920, 1080, 100, 30, 0.75, false);
         assert_eq!((scaled.x, scaled.y), ((47.0 * 0.75 + 0.5) as i32, (157.0 * 0.75 + 0.5) as i32));
+    }
+
+    #[test]
+    fn companion_feedback_sets_status_line_and_preserves_urgent_labels() {
+        let mut hud = HudState::new();
+        assert!(hud_apply_companion_feedback(&mut hud, "Following", false));
+        assert_eq!(hud.status_label, "Following");
+        assert!(!hud_apply_companion_feedback(&mut hud, "Following", false));
+        assert!(!hud_apply_companion_feedback(&mut hud, "Petted", false));
+        assert_eq!(hud.status_label, "Following");
+        assert!(hud_apply_companion_feedback(&mut hud, "Petted", true));
+        assert_eq!(hud.status_label, "Petted");
     }
 }

@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "device": {
+    "using_keyboard_and_mouse_native": "PAD::IS_USING_KEYBOARD_AND_MOUSE",
+    "keyboard_when_true": true,
+    "pad_index": 0
+  },
+  "buttons": [
+    { "button": "A", "pad_vk": 195, "control_hash": 0, "nav": "confirm" },
+    { "button": "B", "pad_vk": 196, "control_hash": 0, "nav": "back" },
+    { "button": "X", "pad_vk": 197, "control_hash": 0, "nav": "none" },
+    { "button": "Y", "pad_vk": 198, "control_hash": 0, "nav": "none" },
+    { "button": "LB", "pad_vk": 199, "control_hash": 0, "nav": "none" },
+    { "button": "RB", "pad_vk": 200, "control_hash": 0, "nav": "none" },
+    { "button": "LT", "pad_vk": 201, "control_hash": 0, "nav": "none" },
+    { "button": "RT", "pad_vk": 202, "control_hash": 0, "nav": "none" },
+    { "button": "DPAD_UP", "pad_vk": 203, "control_hash": 0, "nav": "up" },
+    { "button": "DPAD_DOWN", "pad_vk": 204, "control_hash": 0, "nav": "down" },
+    { "button": "DPAD_LEFT", "pad_vk": 205, "control_hash": 0, "nav": "left" },
+    { "button": "DPAD_RIGHT", "pad_vk": 206, "control_hash": 0, "nav": "right" }
+  ],
+  "axes": {
+    "LX": { "pad_vk": 0, "control_hash": 0 },
+    "LY": { "pad_vk": 0, "control_hash": 0 },
+    "RX": { "pad_vk": 0, "control_hash": 0 },
+    "RY": { "pad_vk": 0, "control_hash": 0 },
+    "LT": { "pad_vk": 0, "control_hash": 0 },
+    "RT": { "pad_vk": 0, "control_hash": 0 }
+  },
+  "poll": {
+    "deadzone_milli": 180,
+    "sensitivity_milli": 2400,
+    "max_axis_step_milli": 1000,
+    "coexist_hold_ms": 900,
+    "query_natives": {
+      "pressed": "PAD::IS_CONTROL_PRESSED",
+      "just_pressed": "PAD::IS_CONTROL_JUST_PRESSED",
+      "just_released": "PAD::IS_CONTROL_JUST_RELEASED",
+      "released": "PAD::IS_CONTROL_RELEASED",
+      "normal": "PAD::GET_CONTROL_NORMAL",
+      "value": "PAD::GET_CONTROL_VALUE",
+      "how_long_ago": "PAD::GET_CONTROL_HOW_LONG_AGO"
+    },
+    "prompt_native": "HUD::_UI_PROMPT_SET_CONTROL_ACTION"
+  },
+  "native_chain": {
+    "signature_confirmed": false,
+    "control_hashes_confirmed": false,
+    "calls": [
+      "PAD::DISABLE_CONTROL_ACTION",
+      "PAD::ENABLE_CONTROL_ACTION",
+      "PAD::GET_CONTROL_HOW_LONG_AGO",
+      "PAD::GET_CONTROL_NORMAL",
+      "PAD::GET_CONTROL_UNBOUND_NORMAL",
+      "PAD::GET_CONTROL_VALUE",
+      "PAD::IS_CONTROL_JUST_PRESSED",
+      "PAD::IS_CONTROL_JUST_RELEASED",
+      "PAD::IS_CONTROL_PRESSED",
+      "PAD::IS_CONTROL_RELEASED",
+      "PAD::IS_LOOK_INVERTED",
+      "PAD::IS_USING_KEYBOARD_AND_MOUSE",
+      "PAD::SET_CONTROL_SHAKE",
+      "PAD::SET_CONTROL_VALUE_NEXT_FRAME",
+      "PAD::SET_INPUT_EXCLUSIVE",
+      "PAD::STOP_CONTROL_SHAKE",
+      "PAD::_ADD_CONTROL_REQUEST",
+      "PAD::_ADD_CONTROL_REQUEST_THIS_FRAME",
+      "PAD::_CLEAR_PAD_TRIGGER_EFFECT",
+      "PAD::_DEACTIVATE_CONTROL_REQUEST",
+      "PAD::_DEACTIVATE_CONTROL_TOGGLE",
+      "PAD::_DEBOUNCE_CONTROL_ACTION",
+      "PAD::_DOES_CONTROL_REQUEST_EXIST",
+      "PAD::_GET_GAMEPLAY_PRESET_LAYER",
+      "PAD::_GET_INPUT_ACTION_FOR_SCRIPT",
+      "PAD::_GET_INPUT_LAYER_PRESET",
+      "PAD::_IS_MOTION_TRIGGER_SETTING_ENABLED",
+      "PAD::_SET_PAD_TRIGGER_EFFECT",
+      "HUD::_UI_PROMPT_SET_CONTROL_ACTION"
+    ]
+  }
+}

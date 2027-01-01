@@ -6,6 +6,7 @@
 //! `[keys]` is the single source of truth for runtime key bindings, loaded on `load()` and
 //! atomically rewritten (`tmp -> rename`) on rebind / restore defaults.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -16,7 +17,9 @@ use pets_core::api::legacy::input::{
     VK_PAD_A, VK_PAD_B, VK_PAD_DDOWN, VK_PAD_DLEFT, VK_PAD_DRIGHT, VK_PAD_DUP, VK_RETURN, VK_RIGHT,
     VK_SPACE, VK_UP,
 };
-use pets_core::api::legacy::settings::{SettingsApply, SettingsCancel, SettingsSnapshot, SettingsTransaction};
+use pets_core::api::legacy::settings::{
+    render_ini_full, SettingsApply, SettingsCancel, SettingsSnapshot, SettingsTransaction,
+};
 use pets_core::api::{tr, ui_layout, Language, UiLayout};
 use pets_host::draw;
 use pets_host::win;
@@ -31,6 +34,10 @@ static CURSOR: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Deadline for swallowing the Esc/B edge that closes the settings page, so `on_tick` cannot
 /// forward it to the K9 menu right after `on_pause_command` closed the page.
 static BACK_SUPPRESS_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+/// Process-global INI, CURSOR and PAGE_TX state; serialize tests that drive them.
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Runtime key map (loaded from `[keys]`). `OnceLock` + `Mutex` keeps the static initialization
 /// const-safe; `pets-core` receives a clone via `set_active_keymap`.
@@ -59,7 +66,7 @@ pub fn title(zh: bool) -> &'static str {
     tr(lang_enum(zh), &ui().settings.title_key)
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     // SAFETY: plain value query.
     unsafe { win::GetTickCount64() }
 }
@@ -90,6 +97,16 @@ pub fn set_ini_path(dir: &Path) {
 
 fn ini() -> PathBuf {
     INI.get().cloned().unwrap_or_else(|| PathBuf::from("GTA-VI-PETs.ini"))
+}
+
+/// Path of the active `GTA-VI-PETs.ini` (used by the L2 key-capture adapter).
+pub fn ini_path() -> PathBuf {
+    ini()
+}
+
+/// Directory holding the plugin INI and its `GTA-VI-PETs` save subfolder.
+pub fn plugins_dir() -> PathBuf {
+    ini().parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
 fn keymap_slot() -> &'static Mutex<KeyMap> {
@@ -132,6 +149,7 @@ pub fn take_captured_key() -> Option<i32> {
 /// Install a key map into both the settings page and `pets-core`'s active map.
 fn install_keymap(km: KeyMap) {
     pets_core::api::legacy::input::set_active_keymap(km.clone());
+    crate::gameui_page::sync_keymap(km.clone());
     *keymap_slot().lock().unwrap_or_else(|e| e.into_inner()) = km;
 }
 
@@ -462,13 +480,90 @@ pub(crate) fn draft_set(ini: &str, value: i32, is_bool: bool) {
     }
 }
 
-/// Apply the Draft once: fixed-order companion apply + single atomic full INI overwrite.
-pub(crate) fn apply_transaction() -> Option<SettingsApply> {
-    let apply = {
-        let mut guard = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = guard.as_mut()?;
-        tx.apply()
-    };
+fn keymap_draft_pairs(km: &KeyMap) -> BTreeMap<String, u32> {
+    km.to_ini_lines()
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once('='))
+        .map(|(action, val)| {
+            let vk = val.split(',').next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or_default();
+            (action.to_string(), vk)
+        })
+        .collect()
+}
+
+/// Mutate only the Draft `[keys]` bindings (including `legacy_f6`); no disk write here.
+pub(crate) fn draft_set_keymap(km: KeyMap) {
+    if let Some(tx) = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        tx.draft.keys = keymap_draft_pairs(&km);
+    }
+}
+
+/// Tab 3 restore-defaults: stage defaults in Draft, applied on Apply and rolled back on Cancel.
+pub(crate) fn draft_restore_default_keys() {
+    draft_set_keymap(KeyMap::default());
+}
+
+/// Tab 3 one-key F6 restore: stage the opt-in in Draft, applied on Apply only.
+pub(crate) fn draft_restore_legacy_f6() {
+    let mut km = KeyMap::default();
+    km.restore_legacy_f6();
+    draft_set_keymap(km);
+}
+
+#[cfg(test)]
+pub(crate) fn draft_keys() -> Option<BTreeMap<String, u32>> {
+    PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|tx| tx.draft.keys.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_keys() -> Option<BTreeMap<String, u32>> {
+    PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|tx| tx.snapshot.keys.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn draft_value(ini: &str) -> Option<i32> {
+    PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|tx| {
+        if ini == "enabled" {
+            Some(i32::from(tx.draft.enabled))
+        } else {
+            tx.draft.toggles.get(ini).map(|v| i32::from(*v))
+                .or_else(|| tx.draft.numbers.get(ini).copied())
+        }
+    })
+}
+
+/// Committed `[pets]` value from live runtime state; used to initialize native row_desc.
+pub(crate) fn committed_value(ini: &str) -> Option<i32> {
+    if ini == "enabled" {
+        return Some(i32::from(enabled()));
+    }
+    let c = companion::config_snapshot();
+    match ini {
+        "AttackLethal" => Some(i32::from(c.attack_lethal)),
+        "AutoDefend" => Some(i32::from(c.auto_defend)),
+        "RealFollow" => Some(i32::from(c.real_follow)),
+        "AllowTruckBed" => Some(i32::from(c.allow_truck_bed)),
+        "ShowHud" => Some(i32::from(c.show_hud)),
+        "InvincibleDog" => Some(i32::from(c.invincible_dog)),
+        "AllowEnteringInteriors" => Some(i32::from(c.allow_entering_interiors)),
+        "WhistleVolume" => Some(c.whistle_volume),
+        "SearchRadius" => Some(c.search_radius as i32),
+        "RoamRadius" => Some(c.roam_radius as i32),
+        "TeleportDistance" => Some(c.teleport_distance as i32),
+        _ => None,
+    }
+}
+
+/// Commit one Draft to `path`, syncing companion config and the runtime KeyMap.
+/// A failed write leaves the transaction committed state untouched and never logs `applied`.
+fn commit_to(tx: &mut SettingsTransaction, path: &Path) -> Option<SettingsApply> {
+    let pending = render_ini_full(&tx.draft);
+    if !write_ini_atomic(path, &pending) {
+        pets_host::log_line(&format!("settings: apply write failed file={}", path.display()));
+        return None;
+    }
+    let apply = tx.apply();
     for line in apply.ini.lines() {
         if line.starts_with('[') && line != "[pets]" {
             break;
@@ -479,9 +574,6 @@ pub(crate) fn apply_transaction() -> Option<SettingsApply> {
             }
             let _ = companion::apply_config_key(key, val);
         }
-    }
-    if !write_ini_atomic(&ini(), &apply.ini) {
-        pets_host::log_line(&format!("settings: apply write failed file={}", ini().display()));
     }
     ENABLED.store(apply.enabled, Ordering::Relaxed);
     companion::set_enabled(apply.enabled);
@@ -494,18 +586,36 @@ pub(crate) fn apply_transaction() -> Option<SettingsApply> {
     if lang == "zh" || lang == "en" {
         LANG_ZH.store(lang == "zh", Ordering::Relaxed);
     }
+    let pairs = apply
+        .ini
+        .lines()
+        .skip_while(|line| !line.starts_with("[keys]"))
+        .skip(1)
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<Vec<_>>();
+    let mut km = KeyMap::default();
+    km.load_from_pairs(pairs);
+    install_keymap(km);
     Some(apply)
+}
+
+/// Apply the Draft once: fixed-order companion apply + single atomic full INI overwrite.
+pub(crate) fn apply_transaction() -> Option<SettingsApply> {
+    let mut guard = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner());
+    commit_to(guard.as_mut()?, &ini())
 }
 
 /// Committed value of one `[pets]` key, used to restore native rows on Cancel / Back.
 pub(crate) fn snapshot_value(ini: &str) -> Option<i32> {
     let guard = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner());
-    let tx = guard.as_ref()?;
+    let Some(tx) = guard.as_ref() else { return committed_value(ini) };
     if ini == "enabled" {
         return Some(i32::from(tx.snapshot.enabled));
     }
     tx.snapshot.toggles.get(ini).map(|v| i32::from(*v))
         .or_else(|| tx.snapshot.numbers.get(ini).copied())
+        .or_else(|| committed_value(ini))
 }
 
 /// Cancel / Back: discard Draft, restore Snapshot, no disk write.
@@ -560,10 +670,16 @@ fn settings_snapshot() -> SettingsSnapshot {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
-        keys: Action::ALL
-            .iter()
-            .filter_map(|a| km.vk(*a).map(|vk| (a.as_str().to_string(), u32::try_from(vk).unwrap_or_default())))
-            .collect(),
+        keys: {
+            let mut keys: BTreeMap<String, u32> = Action::ALL
+                .iter()
+                .filter_map(|a| km.vk(*a).map(|vk| (a.as_str().to_string(), u32::try_from(vk).unwrap_or_default())))
+                .collect();
+            if km.legacy_f6() {
+                keys.insert("legacy_f6".to_string(), 1);
+            }
+            keys
+        },
     }
 }
 
@@ -701,7 +817,7 @@ pub fn on_key(vk: u32, down: i32, mods: u32) -> bool {
             adjust(ROW_ENABLE + cur as i32, 1)
         }
         VK_INSERT => {
- // Reserved: consumed by the settings page only; L2 adopt action is wired in .
+            // Reserved: consumed by the settings page only, never forwarded as a left adjust.
             pets_host::emit_event("pets.settings.insert", "");
         }
         VK_DELETE => {
@@ -772,12 +888,10 @@ pub fn draw_page() {
 mod tests {
     use super::*;
 
-    /// CURSOR / BACK_SUPPRESS_UNTIL are process globals; serialize the tests that drive them.
-    static PAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn page_open_uses_draft_snapshot_transaction() {
-        let _guard = PAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         open_page();
         {
             let guard = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner());
@@ -797,7 +911,7 @@ mod tests {
 
     #[test]
     fn close_page_ui_suppresses_only_one_back_edge() {
-        let _guard = PAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         close_page_ui();
         assert!(!page_open());
         assert!(!consume_back_edge(VK_UP as u32), "arrow keys are not back edges");
@@ -875,7 +989,7 @@ mod tests {
 
     #[test]
     fn settings_on_key_rejects_insert_delete_as_left_right_and_enter_once() {
-        let _guard = PAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         open_page();
         CURSOR.store(8, Ordering::Relaxed); // Whistle volume (number row)
         let before = companion::config_snapshot().whistle_volume;
@@ -887,5 +1001,52 @@ mod tests {
         assert!(on_key(VK_PAD_A as u32, 1, 0), "PadA is consumed once by settings page");
         assert!(on_key(VK_RETURN as u32, 1, pets_abi::VISE_KEY_MOD_REPEAT), "repeat is ignored");
         close_page();
+    }
+
+    #[test]
+    fn apply_preserves_legacy_f6_and_installs_captured_draft_keymap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pets-apply-keymap-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        set_ini_path(&dir);
+        write_ini_atomic(
+            &ini_path(),
+            "[pets]\nenabled=1\nlanguage=zh\n\n[keys]\nlegacy_f6=1\nmenu_toggle=117\n",
+        );
+        load();
+        assert!(keymap().legacy_f6());
+        assert_eq!(keymap().vk(Action::MenuToggle), Some(pets_core::api::legacy::input::VK_F6));
+        open_transaction();
+        let mut captured = keymap();
+        assert_eq!(captured.rebind(Action::Follow, b'K' as i32), Ok(()));
+        draft_set_keymap(captured);
+        let apply = apply_transaction().expect("apply writes full INI");
+        assert!(apply.ini.contains("legacy_f6=1\n"));
+        assert!(apply.ini.contains("menu_toggle=117\n"));
+        assert!(apply.ini.contains(&format!("follow={}\n", b'K' as i32)));
+        assert_eq!(keymap().vk(Action::Follow), Some(b'K' as i32));
+        assert!(keymap().legacy_f6());
+        let text = read_ini_text(&ini_path());
+        assert!(text.contains("legacy_f6=1"));
+        assert!(text.contains("menu_toggle=117"));
+        close_page();
+    }
+
+    #[test]
+    fn apply_write_failure_does_not_log_applied_or_commit_snapshot() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pets-apply-fail-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("missing_subdir").join("GTA-VI-PETs.ini");
+        *PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(SettingsTransaction::open(settings_snapshot()));
+        let before = keymap();
+        let mut tx = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap();
+        let flip = if tx.snapshot.keys.get("legacy_f6").copied() == Some(1) { 0 } else { 1 };
+        tx.draft.keys.insert("legacy_f6".into(), flip);
+        assert!(tx.changed() >= 1);
+        assert!(commit_to(&mut tx, &bad).is_none());
+        assert!(tx.changed() >= 1, "draft must not be committed on write failure");
+        assert_eq!(keymap().to_ini_lines(), before.to_ini_lines(), "runtime keymap must not change on write failure");
     }
 }

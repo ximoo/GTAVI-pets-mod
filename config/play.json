@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "selection": {
+    "choose_multiplier": 6364136223846793005,
+    "choose_salt": 1,
+    "trick_multiplier": 2862933555777941757,
+    "trick_playful_bonus": 2,
+    "min_weight": 1
+  },
+  "trait_archive": {
+    "key": "trait",
+    "fallback": "clingy",
+    "fallback_strategy": "declared_fallback"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "pickup": {
+    "max_distance_cm": 300,
+    "allowed_models": ["duffle_bag_carriable"],
+    "require_alive": true
+  },
+  "attach": {
+    "mount_bones": ["spine3", "mouth"],
+    "default_bone": "spine3"
+  },
+  "detach": {
+    "max_drop_distance_cm": 250,
+    "target_interior": 0
+  },
+  "native_chain": {
+    "signature_confirmed": false,
+    "calls": [
+      "ENTITY::ATTACH_ENTITY_TO_ENTITY",
+      "ENTITY::DETACH_ENTITY"
+    ]
+  }
+}

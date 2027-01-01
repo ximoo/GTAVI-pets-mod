@@ -264,6 +264,8 @@ pub struct BondedPet {
     pub look: u32,
     /// Stable catalog id (design §5.5); archive stores id, never an array index.
     pub outfit_id: String,
+    /// Serialized saddle-bag entries for this archive (empty when none are stored).
+    pub saddle_bag: String,
     pub bond_level: u8,
     pub bond_xp: u8,
     pub hunger: f32,
@@ -288,6 +290,7 @@ impl BondedPet {
             model,
             look,
             outfit_id: String::new(),
+            saddle_bag: String::new(),
             bond_level: 0,
             bond_xp: 0,
             hunger: 80.0,
@@ -311,6 +314,7 @@ impl BondedPet {
             model: 0,
             look: 0,
             outfit_id: String::new(),
+            saddle_bag: String::new(),
             bond_level: s.bond_level.clamp(0, 3) as u8,
             bond_xp: s.bond_xp.max(0) as u8,
             hunger: s.hunger,
@@ -489,7 +493,7 @@ impl BondingFile {
         let mut out = self.tuning.render();
         for (i, p) in self.roster.pets.iter().enumerate() {
             out.push_str(&format!(
-                "\n[pet.{i}]\nuid={}\nname={}\nspecies={}\nbreed_id={}\nmodel={}\nlook={}\noutfit_id={}\nbond_level={}\nbond_xp={}\nhunger={}\naffection={}\nstate={}\nadopted_from_world={}\nadopted_at_ms={}\nlast_seen={}\nreleased_at_ms={}\nrelease_pos={}\n",
+                "\n[pet.{i}]\nuid={}\nname={}\nspecies={}\nbreed_id={}\nmodel={}\nlook={}\noutfit_id={}\nsaddle_bag={}\nbond_level={}\nbond_xp={}\nhunger={}\naffection={}\nstate={}\nadopted_from_world={}\nadopted_at_ms={}\nlast_seen={}\nreleased_at_ms={}\nrelease_pos={}\n",
                 p.uid,
                 p.name,
                 p.species,
@@ -497,6 +501,7 @@ impl BondingFile {
                 p.model,
                 p.look,
                 p.outfit_id,
+                p.saddle_bag,
                 p.bond_level,
                 p.bond_xp,
                 p.hunger,
@@ -576,6 +581,7 @@ pub fn parse_bonding(text: &str, max: usize) -> BondingFile {
                     "model" => pet.model = parse_u64(value).unwrap_or(pet.model),
                     "look" => pet.look = parse_u64(value).map(|v| v as u32).unwrap_or(pet.look),
                     "outfit_id" => pet.outfit_id = value.to_string(),
+                    "saddle_bag" => pet.saddle_bag = value.to_string(),
                     "bond_level" => pet.bond_level = parse_i64(value).unwrap_or(pet.bond_level as i64).clamp(0, 3) as u8,
                     "bond_xp" => pet.bond_xp = parse_i64(value).unwrap_or(pet.bond_xp as i64).clamp(0, 9) as u8,
                     "hunger" => pet.hunger = parse_f32(value).unwrap_or(pet.hunger).clamp(0.0, 100.0),
@@ -636,6 +642,7 @@ fn empty_pet() -> BondedPet {
         model: 0,
         look: 0,
         outfit_id: String::new(),
+        saddle_bag: String::new(),
         bond_level: 0,
         bond_xp: 0,
         hunger: 80.0,
@@ -923,6 +930,25 @@ mod tests {
         assert_eq!(released.release_pos, Some((12.5, -3.25, 4.0)));
         assert_eq!(released.outfit_id, "pets.outfit.dog.harness.01");
         assert!(back.roster.is_full() == false);
+    }
+
+    #[test]
+    fn saddle_bag_field_round_trips_without_affecting_existing_fields() {
+        let mut pet = BondedPet::new_world_adopt(
+            "horse-1".into(), "Shadow".into(), Species::Dog, "h".into(), 1, 2, 10,
+        );
+        pet.species = "horse".into();
+        pet.outfit_id = "pets.mount.horse.tack.default".into();
+        pet.saddle_bag = "L:prop.medkit@11,22;R:prop.torch@33,44".into();
+        let mut roster = Roster::new(3);
+        roster.add(pet, false).unwrap();
+        let file = BondingFile { tuning: BondTuning::default(), roster };
+        let text = file.render();
+        assert!(text.contains("saddle_bag=L:prop.medkit@11,22;R:prop.torch@33,44\n"));
+        let back = parse_bonding(&text, 3);
+        assert_eq!(back, file);
+        assert_eq!(back.roster.find("horse-1").unwrap().saddle_bag,
+            "L:prop.medkit@11,22;R:prop.torch@33,44");
     }
 
     #[test]

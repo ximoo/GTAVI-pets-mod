@@ -6,19 +6,28 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-use pets_abi::limits::KEY_EVENT_QUEUE_MAX;
+use pets_abi::{limits::KEY_EVENT_QUEUE_MAX, vise_draw_api_v1};
+use pets_core::api::legacy::gamepad::{
+    self, Device, GamepadConfig, GamepadState, NavAction, NavLayer, PadBindings,
+};
 use pets_core::api::legacy::input::{
-    coexist_bound_vks, coexist_consume, consume_layer, Action, ConsumeLayer, KeyEvent, KeyMap,
+    coexist_bound_vks, consume_layer, Action, ConsumeLayer, KeyEvent, KeyMap,
     LayerState, VK_DOWN, VK_ESCAPE, VK_PAD_A, VK_PAD_B, VK_PAD_DDOWN, VK_PAD_DUP, VK_RETURN,
     VK_UP,
 };
+use pets_core::api::ports::{GamepadPort, GamepadQuery};
+use pets_core::api::legacy::i18n::Language;
+use pets_core::api::legacy::interact_menu as im;
 use pets_core::api::legacy::menu::{
-    assemble_interaction_menu, interaction_menu_open_log, interaction_menu_select_log, Anchor,
-    InteractionMenuState, PartnerCharacter, PetAvatarSource,
+    assemble_interaction_menu, interaction_menu_open_log, interaction_menu_select_log,
+    take_rename_request, Anchor, InteractionMenuState, PartnerCharacter, PetAvatarSource,
 };
 use pets_core::api::legacy::pet::{self, Host as CoreHost};
+use pets_core::api::legacy::rename::RenameOrigin;
+use pets_host::adapters::vise_gamepad;
+use pets_host::adapters::vise_interact_menu as menu_adapter;
 use pets_host::pet_host::K9Host;
 use pets_host::log_line;
 
@@ -39,12 +48,19 @@ struct KeyEventQueue {
 /// `on_key` must never lock `STATE`; it queues here instead.
 static KEYS: Mutex<Vec<KeyEventQueue>> = Mutex::new(Vec::new());
 
-/// L1 interaction menu skeleton state and last consuming layer .
+/// L1 floating context interaction menu state and last consuming layer.
 struct Runtime {
     interaction_open: bool,
     interaction_state: Option<InteractionMenuState>,
     cursor: usize,
     last_layer: Option<ConsumeLayer>,
+    open_requested: bool,
+    avatar_source: PetAvatarSource,
+    avatar_ok: bool,
+    species: String,
+    bond_level: u8,
+    was_partner_present: bool,
+    native_context_tried: bool,
 }
 
 impl Runtime {
@@ -54,6 +70,13 @@ impl Runtime {
             interaction_state: None,
             cursor: 0,
             last_layer: None,
+            open_requested: false,
+            avatar_source: PetAvatarSource::Procedural,
+            avatar_ok: false,
+            species: String::new(),
+            bond_level: 0,
+            was_partner_present: false,
+            native_context_tried: false,
         }
     }
 }
@@ -84,6 +107,180 @@ fn queue_key(key: u32) {
     if keys.len() < KEY_EVENT_QUEUE_MAX {
         keys.push(KeyEventQueue { key, was_down: false, is_up: false });
     }
+}
+
+/// Forward only gamepad key-up edges so `K9Host::on_event` clears the `self.pad` bit.
+fn queue_pad_up(key: u32) {
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.len() < KEY_EVENT_QUEUE_MAX {
+        keys.push(KeyEventQueue { key, was_down: true, is_up: true });
+    }
+}
+
+/// Gamepad config loaded once from `config/gamepad.json` with embedded fallback.
+fn gamepad_cfg() -> &'static GamepadConfig {
+    static CFG: OnceLock<GamepadConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let fallback = GamepadConfig::embedded();
+        let path = settings::plugins_dir().join("config").join("gamepad.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match GamepadConfig::parse(&text) {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    log_line("config: fallback embedded schema=1 reason=gamepad_invalid");
+                    fallback
+                }
+            },
+            Err(_) => fallback,
+        }
+    })
+}
+
+struct GamepadRuntime {
+    cfg: &'static GamepadConfig,
+    bindings: PadBindings,
+    state: GamepadState,
+}
+
+impl GamepadRuntime {
+    fn new() -> Self {
+        let cfg = gamepad_cfg();
+        let mut bindings = PadBindings::default_with_config(cfg);
+        let path = settings::ini_path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let mut in_pad = false;
+            let pairs: Vec<(String, String)> = text
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                        in_pad = trimmed.eq_ignore_ascii_case("[gamepad]");
+                        return None;
+                    }
+                    if !in_pad {
+                        return None;
+                    }
+                    trimmed.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                })
+                .collect();
+            bindings.load_from_pairs(pairs, &settings::keymap(), cfg);
+        }
+        Self { cfg, bindings, state: GamepadState::default() }
+    }
+}
+
+fn gamepad_runtime() -> &'static Mutex<GamepadRuntime> {
+    static GP: OnceLock<Mutex<GamepadRuntime>> = OnceLock::new();
+    GP.get_or_init(|| Mutex::new(GamepadRuntime::new()))
+}
+
+/// One script-tick gamepad poll outcome, kept separate from native calls for offline tests.
+#[derive(Default)]
+struct GamepadPoll {
+    logs: Vec<String>,
+    down_edges: Vec<i32>,
+    up_edges: Vec<i32>,
+    interact_vks: Vec<i32>,
+    capture_vks: Vec<i32>,
+    pad_vks: Vec<i32>,
+    cleared: bool,
+}
+
+/// Script-tick polling of declared `PAD::*` queries. Never called from `on_key` or `on_hud`.
+fn poll_gamepad(
+    port: &dyn GamepadPort,
+    layers: &LayerState,
+    km: &KeyMap,
+    now_ms: u64,
+    ui_open: bool,
+    foreground: bool,
+    rows: usize,
+) -> GamepadPoll {
+    let mut out = GamepadPoll::default();
+    let mut rt = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    out.pad_vks = rt.cfg.buttons.iter().map(|b| b.pad_vk).collect();
+    let muted = ui_open || !foreground || layers.ui_menu_open;
+
+    if let Some(using_km) = port.using_keyboard_and_mouse() {
+        let device = Device::from_keyboard_mouse(using_km, rt.cfg.keyboard_when_true);
+        if let Some(line) = rt.state.set_device(device) {
+            out.logs.push(line);
+            if device == Device::Gamepad {
+                out.logs.push(rt.cfg.load_log());
+            }
+        }
+        if !rt.state.device_logged {
+            out.logs.push(rt.state.first_device_log());
+        }
+    }
+    if muted || rt.state.device != Device::Gamepad {
+        let reason = if !foreground { "focus_lost" } else if ui_open { "pause" } else { "device_keyboard" };
+        let held = rt.state.clear(reason);
+        if !held.is_empty() || !out.up_edges.is_empty() {
+            out.up_edges.extend(held);
+            out.cleared = true;
+            out.logs.push(format!("gamepad: cleared reason={reason}"));
+        }
+        return out;
+    }
+
+    if rt.cfg.signature_confirmed {
+        if let Some(b) = rt.cfg.nav_button("confirm") {
+            let _ = port.set_prompt_action(&b.button, "action.confirm");
+        }
+    }
+
+    for b in &rt.cfg.buttons {
+        let pressed = port.control(&b.button, GamepadQuery::Pressed).unwrap_or(false);
+        let just_pressed = port.control(&b.button, GamepadQuery::JustPressed).unwrap_or(false);
+        if pressed {
+            if rt.state.press(b.pad_vk, now_ms) {
+                out.down_edges.push(b.pad_vk);
+                if let Some((action, _)) = gamepad::consume_pad_edge(b.pad_vk, km, &rt.bindings, layers) {
+                    out.logs.push(gamepad::poll_log(action, b.pad_vk, true));
+                }
+            }
+        } else if rt.state.release(b.pad_vk) {
+            out.up_edges.push(b.pad_vk);
+            if let Some((action, _)) = gamepad::consume_pad_edge(b.pad_vk, km, &rt.bindings, layers) {
+                out.logs.push(gamepad::poll_log(action, b.pad_vk, false));
+            }
+        }
+        if just_pressed {
+            if let Some((_, layer)) = gamepad::consume_pad_edge(b.pad_vk, km, &rt.bindings, layers) {
+                match layer {
+                    ConsumeLayer::InteractMenu => out.interact_vks.push(b.pad_vk),
+                    ConsumeLayer::RebindCapture | ConsumeLayer::Edit => {
+                        out.capture_vks.push(b.pad_vk)
+                    }
+                    ConsumeLayer::L0 => {
+                        if !out.down_edges.contains(&b.pad_vk) {
+                            out.down_edges.push(b.pad_vk);
+                        }
+                    }
+                    ConsumeLayer::SettingsPage => {}
+                }
+            }
+            if let Some(nav) = NavAction::from_nav(&b.nav) {
+                let focus = rt.state.nav_step(nav, rows);
+                if rows > 0 || rt.state.layer == NavLayer::Preview {
+                    out.logs.push(gamepad::nav_log(rt.state.layer, focus));
+                }
+            }
+        }
+    }
+
+    if layers.settings_page || rt.state.layer == NavLayer::Preview {
+        let dx = port.axis("LX").unwrap_or(0.0);
+        let dy = port.axis("LY").unwrap_or(0.0);
+        let (dx, dy) = gamepad::axis_delta(dx, dy, rt.cfg);
+        if dx != 0.0 || dy != 0.0 {
+            let cfg = rt.cfg;
+            rt.state.apply_axis(dx, dy, cfg);
+            out.logs.push(gamepad::nav_log(NavLayer::Preview, rt.state.focus));
+        }
+    }
+    out
 }
 
 /// Construct the K9 host and load config/settings/overlay once.
@@ -120,46 +317,187 @@ fn coexist_target_present() -> bool {
 }
 
 /// Script-tick evaluation of `coexist_consume` over every currently bound coexist key.
-/// Short presses never consume; only a qualifying hold logs `input: consumed by=l0 vk=<vk>`.
+/// Short presses never consume; a qualifying hold logs `input: consumed by=l0 vk=<vk>` once
+/// per hold through per-key `GamepadState` timing, never on every subsequent tick.
 fn resolve_coexist_consume(
     hold_ms: u64,
     threshold_ms: u64,
     target_present: bool,
     layers: &LayerState,
     km: &KeyMap,
+    state: &mut GamepadState,
+    now_ms: u64,
 ) -> Option<i32> {
     for vk in coexist_bound_vks(km) {
-        let ev = KeyEvent { vk, down: true, repeat: false, mods: 0 };
-        if coexist_consume(ev, hold_ms, threshold_ms, target_present, layers, km) {
+        if state.coexist_once(vk, now_ms, hold_ms, threshold_ms, target_present, layers, km) {
             return Some(vk);
         }
     }
     None
 }
 
+/// Snapshot of the live active companion used by the floating context panel.
+/// `BondedPet.name` in the roster is the single truth for the displayed free-form name.
+pub(crate) fn active_pet_snapshot() -> (String, String, String, u8) {
+    pet::pet_with(|p| {
+        let entry = p.roster.active().cloned();
+        let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| p.name().to_string());
+        let uid = entry.as_ref().map(|e| e.uid.clone()).unwrap_or_else(|| p.st.uid.clone());
+        let species = entry.as_ref().map(|e| e.species.clone()).unwrap_or_else(|| p.settings.species.clone());
+        let bond_level = entry.as_ref().map(|e| e.bond_level).unwrap_or(p.st.bond_level);
+        (name, uid, species, bond_level)
+    })
+}
+
+/// Script-tick refresh of the L1 floating context menu: dual-protagonist probe, screen
+/// projection anchor, live pet name/uid and optional native-context experiment.
+fn refresh_interaction_menu() {
+    let l = im::layout();
+    let (name, uid, species, bond_level) = active_pet_snapshot();
+    let (interaction_open, open_requested, was_partner_present, native_context_tried) = {
+        let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        (rt.interaction_open, rt.open_requested, rt.was_partner_present, rt.native_context_tried)
+    };
+    // Keep native probing off the tick when the panel is closed, except for the cheap
+    // presence check that arms auto-open and the full projection probe on actual opening.
+    let presence = (!interaction_open && !open_requested && l.auto_open)
+        .then(menu_adapter::probe_partner_presence);
+    let rising_partner = presence.as_ref().is_some_and(|p| p.partner_present) && !was_partner_present;
+    let full_probe = interaction_open || open_requested || rising_partner;
+    let probe = if full_probe {
+        menu_adapter::probe_partner(&species)
+    } else {
+        presence.unwrap_or_default()
+    };
+
+    let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if full_probe && probe.partner_present && !native_context_tried {
+        rt.native_context_tried = true;
+        let _ = menu_adapter::native_context_probe(probe.ped_a, probe.ped_b);
+    }
+    let rising_partner = probe.partner_present && !rt.was_partner_present;
+    rt.was_partner_present = probe.partner_present;
+
+    let has_pet = !name.is_empty() && !uid.is_empty();
+    let should_open = has_pet
+        && (rt.open_requested
+            || (l.auto_open && rising_partner && !settings::page_open() && !settings::rebind_capture()));
+    if !has_pet && rt.interaction_open {
+        rt.interaction_open = false;
+        rt.interaction_state = None;
+        rt.cursor = 0;
+        log_line("interact_menu: close");
+    }
+    if should_open {
+        rt.open_requested = false;
+        let avatar_source = if l.avatar.native_icon_file.is_empty() {
+            PetAvatarSource::Procedural
+        } else {
+            PetAvatarSource::Native
+        };
+        let rgba = im::emblem_rgba(l, &species);
+        let ok = !rgba.is_empty();
+        rt.avatar_source = avatar_source;
+        rt.avatar_ok = ok;
+        rt.species = species;
+        rt.bond_level = bond_level;
+        if open_interaction_menu(
+            probe.partner_present,
+            probe.partner_character,
+            &name,
+            &uid,
+            avatar_source,
+            probe.anchor,
+        )
+        .is_some()
+        {
+            im::avatar_log(avatar_source, ok);
+        }
+    } else if rt.interaction_open {
+        rt.species = species;
+        rt.bond_level = bond_level;
+        rt.interaction_state = assemble_interaction_menu(
+            probe.partner_present,
+            probe.partner_character,
+            &name,
+            &uid,
+            rt.avatar_source,
+            probe.anchor,
+        );
+        if rt.interaction_state.is_none() {
+            rt.interaction_open = false;
+            rt.cursor = 0;
+            log_line("interact_menu: close");
+        }
+    }
+}
+
 /// Per-frame tick: `ui_open` when a VISE menu or our settings page is on screen.
 pub fn tick(ui_open: bool, zh: bool, dt: f32) {
+    if take_rename_request() {
+        let (name, uid, _, _) = active_pet_snapshot();
+        crate::begin_rename(RenameOrigin::Menu, &uid, &name);
+        settings::set_editing(true);
+    }
+    refresh_interaction_menu();
     let events = take_keys();
     let interaction_open = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).interaction_open;
     let layers = layer_state(interaction_open);
     let km = settings::keymap();
     let target_present = coexist_target_present();
+    let now_ms = settings::now_ms();
+    let rows = interaction_menu_state().map(|s| s.pet_rows.len()).unwrap_or_default();
+    // Script-tick-only `PAD::*` polling; never invoked from `on_key` / `register_hud`.
+    let adapter = vise_gamepad::GamepadAdapter::from_config(gamepad_cfg().clone());
+    let poll = with_host(|h| {
+        let fg = pets_core::api::legacy::platform::overlay_game_foreground(h);
+        poll_gamepad(&adapter, &layers, &km, now_ms, ui_open, fg, rows)
+    })
+    .unwrap_or_default();
+    for line in &poll.logs {
+        log_line(line);
+    }
+    {
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        for vk in &poll.interact_vks {
+            interact_menu_key(&mut rt, *vk, &km);
+        }
+        for vk in &poll.capture_vks {
+            settings::set_captured_key(*vk);
+        }
+    }
     let consumed = with_host(|h| {
         for ev in events {
             h.on_event(ev.key, ev.was_down, ev.is_up);
         }
+        if poll.cleared {
+            vise_gamepad::clear_host_pad(h, &poll.pad_vks);
+        } else {
+            for &vk in &poll.down_edges {
+                vise_gamepad::emit_host_pad_edge(h, vk, true);
+            }
+            for &vk in &poll.up_edges {
+                vise_gamepad::emit_host_pad_edge(h, vk, false);
+            }
+        }
         h.tick(ui_open, zh, dt);
- // live path: `input.interact_held_ms` (K9Host::interact_held_ms) decides whether
-        // E / PadX is consumed by L0 on this tick; short presses return to native interaction.
+        // `input.interact_held_ms` decides whether E / PadX is consumed by L0 on this
+        // tick; the pad bit was already set by the real down edge, so no synthetic
+        // permanent pad-down is emitted here (clears pad-held state on key-up).
         let hold_ms = h.interact_held_ms();
         let threshold_ms = h.config_snapshot().wild_tame_hold_ms as u64;
-        let vk = resolve_coexist_consume(hold_ms, threshold_ms, target_present, &layers, &km);
-        if let Some(vk) = vk {
-            h.on_event(vk as u32, false, false);
-        }
-        vk
+        let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        resolve_coexist_consume(
+            hold_ms,
+            threshold_ms,
+            target_present,
+            &layers,
+            &km,
+            &mut gp.state,
+            now_ms,
+        )
     });
-    if consumed.flatten().is_some() {
+    if consumed.is_some() {
         RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).last_layer = Some(ConsumeLayer::L0);
     }
 }
@@ -169,15 +507,48 @@ pub fn tick(ui_open: bool, zh: bool, dt: f32) {
 /// `coexist_consume` so short presses return to native interaction; never calls natives or
 /// locks `STATE`.
 pub fn on_key(key: u32, down: bool, up: bool) {
-    if !down || up {
+    let cfg = gamepad_cfg();
+    let vk = key as i32;
+    if up {
+        // Pad key-up must reach K9Host so `self.pad` bits and hold timers clear; all other
+        // key-up events remain owned by the native game.
+        if cfg.is_pad_vk(vk) {
+            queue_pad_up(key);
+        }
+        gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner()).state.release(vk);
         return;
     }
-    let ev = KeyEvent { vk: key as i32, down: true, repeat: false, mods: 0 };
+    if !down {
+        return;
+    }
+    if coexist_bound_vks(&settings::keymap()).contains(&vk) {
+        gamepad_runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .press(vk, settings::now_ms());
+    }
+    let ev = KeyEvent { vk, down: true, repeat: false, mods: 0 };
     let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
     let layers = layer_state(rt.interaction_open);
     let km = settings::keymap();
-    let Some(layer) = consume_layer(ev, &layers, &km) else {
-        return;
+    let layer = match consume_layer(ev, &layers, &km) {
+        Some(layer) => layer,
+        None => {
+            // L1 opens on the configurable menu key; deferred to the script tick because
+            // dual-protagonist detection calls natives.
+            if !rt.interaction_open
+                && !layers.ui_menu_open
+                && !layers.settings_page
+                && !layers.rebind_capture
+                && !layers.editing
+                && km.vk(Action::MenuToggle) == Some(ev.vk)
+            {
+                rt.open_requested = true;
+                rt.last_layer = Some(ConsumeLayer::InteractMenu);
+            }
+            return;
+        }
     };
     rt.last_layer = Some(layer);
     if layer == ConsumeLayer::RebindCapture || layer == ConsumeLayer::Edit {
@@ -186,6 +557,33 @@ pub fn on_key(key: u32, down: bool, up: bool) {
         interact_menu_key(&mut rt, ev.vk, &km);
     } else if layer == ConsumeLayer::L0 {
         queue_key(key);
+    }
+}
+
+/// Dispatch a chosen nested row through the live L0 / rename paths. Rows whose owning feature
+/// lands in a later phase emit the selection event only and never claim a fake result.
+fn dispatch_row_action(rt: &mut Runtime, action: &str, km: &KeyMap) {
+    let l0_action = match action {
+        "pet_summon_or_release" => Some(Action::SummonOrDismiss),
+        "pet_cmd_follow" => Some(Action::Follow),
+        "pet_play" => Some(Action::Play),
+        _ => None,
+    };
+    if let Some(a) = l0_action {
+        if let Some(vk) = km.vk(a) {
+            let _ = with_host(|h| h.on_event(vk as u32, false, false));
+        }
+        return;
+    }
+    if action == "pet_rename" {
+        if let Some(avatar) = rt.interaction_state.as_ref().and_then(|s| s.pet_avatar.as_ref()) {
+            crate::begin_rename(RenameOrigin::L1Roster, &avatar.uid, &avatar.name);
+            settings::set_editing(true);
+        }
+        rt.interaction_open = false;
+        rt.interaction_state = None;
+        rt.cursor = 0;
+        log_line("interact_menu: close");
     }
 }
 
@@ -211,13 +609,13 @@ fn interact_menu_key(rt: &mut Runtime, vk: i32, km: &KeyMap) {
         if let Some(row) = rt.interaction_state.as_ref().and_then(|s| s.pet_rows.get(rt.cursor)) {
             log_line(&interaction_menu_select_log(row));
             pets_host::emit_event("pets.interact_menu.select", row.action);
+            dispatch_row_action(rt, row.action, km);
         }
     }
 }
 
-/// Assemble and open the L1 dual-protagonist floating context interaction menu skeleton.
-/// Returns `None` when no active pet exists (no empty placeholder). owns rendering.
-#[allow(dead_code)] // calls with live dual-protagonist / active_uid data after wiring
+/// Assemble and open the L1 dual-protagonist floating context interaction menu.
+/// Returns `None` when no active pet exists (no empty placeholder).
 pub fn open_interaction_menu(
     partner_present: bool,
     partner_character: PartnerCharacter,
@@ -252,19 +650,38 @@ pub fn close_interaction_menu() {
     }
 }
 
-#[allow(dead_code)] // draw/cursor integration
 pub fn interaction_menu_open() -> bool {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).interaction_open
 }
 
-#[allow(dead_code)] // draw integration
 pub fn interaction_menu_state() -> Option<InteractionMenuState> {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).interaction_state.clone()
 }
 
-#[allow(dead_code)] // diagnostics / key-capture routing
+#[cfg(test)]
 pub fn last_consume_layer() -> Option<ConsumeLayer> {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).last_layer
+}
+
+/// Draw the floating context panel and nested pet avatar/rows inside `register_hud`.
+/// Reads only cached runtime state; never invokes game natives on the overlay thread.
+pub fn draw_interaction(api: &vise_draw_api_v1, lang: Language) {
+    let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if !rt.interaction_open {
+        return;
+    }
+    let Some(state) = rt.interaction_state.clone() else { return };
+    let rgba = im::emblem_rgba(im::layout(), &rt.species);
+    let _ = menu_adapter::draw_panel(
+        api,
+        &state,
+        rt.cursor,
+        lang,
+        &rt.species,
+        rt.bond_level,
+        &rgba,
+        rt.avatar_ok,
+    );
 }
 
 /// Runtime key map access and rebind entry points (settings owns atomic INI persistence).
@@ -336,8 +753,11 @@ pub fn pet_look_position() -> (i32, i32) {
 mod tests {
     use super::*;
 
+    static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn interaction_menu_skeleton_open_select_close() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         close_interaction_menu();
         let st = open_interaction_menu(
             true,
@@ -364,17 +784,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_rename_row_enters_free_form_editor() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui_guard = crate::rename_ui::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::rename_ui::reset_for_test();
+        settings::set_editing(false);
+        let mut rt = Runtime::new();
+        rt.interaction_open = true;
+        rt.interaction_state = assemble_interaction_menu(
+            true,
+            PartnerCharacter::Lucia,
+            "Buddy",
+            "uid-9",
+            PetAvatarSource::Procedural,
+            Anchor { x: 0.5, y: 0.4, visible: true },
+        );
+        let km = settings::keymap();
+        dispatch_row_action(&mut rt, "pet_rename", &km);
+        assert!(!rt.interaction_open, "menu closes when rename editor takes over");
+        assert!(crate::rename_ui::editing(), "free-form editor is active");
+        assert!(settings::editing(), "hotkey gating matches editor state");
+        crate::rename_ui::reset_for_test();
+        settings::set_editing(false);
+    }
+
+    #[test]
     fn coexist_live_path_short_press_native_long_press_consumed_menu_yields() {
         use pets_core::api::legacy::input::{coexist_consume, COEXIST_VKS, VK_E, VK_PAD_X};
 
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui_guard = crate::rename_ui::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         close_interaction_menu();
-        settings::close_page();
         {
             let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             rt.last_layer = None;
         }
-        let km = settings::keymap();
-        let layers = layer_state(false);
+        // Isolate keymap and layer flags from concurrent global settings state.
+        let km = KeyMap::default();
+        let layers = LayerState::default();
         assert_eq!(coexist_bound_vks(&km), COEXIST_VKS);
 
         // Short E / PadX key-down edge: no L0 consumption, nothing queued for K9Host.
@@ -387,11 +834,20 @@ mod tests {
             &km
         ), None);
         assert!(KEYS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        assert_eq!(resolve_coexist_consume(200, 900, true, &layers, &km), None);
+        let mut state = GamepadState::default();
+        state.press(VK_E, 1000);
+        state.press(VK_PAD_X, 1000);
+        assert_eq!(resolve_coexist_consume(200, 900, true, &layers, &km, &mut state, 1000), None);
 
-        // Long press with an active/cached target consumes E; with no target returns to native.
-        assert_eq!(resolve_coexist_consume(950, 900, true, &layers, &km), Some(VK_E));
-        assert_eq!(resolve_coexist_consume(950, 900, false, &layers, &km), None);
+        // Long press with an active/cached target consumes E once per hold; no repeated consume.
+        assert_eq!(resolve_coexist_consume(950, 900, true, &layers, &km, &mut state, 1950), Some(VK_E));
+        // Each coexist key consumes once per hold; a still-held PadX fires on its own timing.
+        assert_eq!(resolve_coexist_consume(1100, 900, true, &layers, &km, &mut state, 2100), Some(VK_PAD_X));
+        assert_eq!(resolve_coexist_consume(1100, 900, true, &layers, &km, &mut state, 2200), None);
+        state.release(VK_E);
+        state.release(VK_PAD_X);
+        state.press(VK_E, 3000);
+        assert_eq!(resolve_coexist_consume(950, 900, false, &layers, &km, &mut state, 3950), None);
         assert!(coexist_consume(
             KeyEvent { vk: VK_PAD_X, down: true, repeat: false, mods: 0 },
             950,
@@ -415,9 +871,9 @@ mod tests {
 
         // Native UI menu or L1 interaction menu yields to the game.
         let ui = LayerState { ui_menu_open: true, ..layers };
-        assert_eq!(resolve_coexist_consume(950, 900, true, &ui, &km), None);
+        assert_eq!(resolve_coexist_consume(950, 900, true, &ui, &km, &mut state, 4000), None);
         let interact = LayerState { interact_menu: true, ..layers };
-        assert_eq!(resolve_coexist_consume(950, 900, true, &interact, &km), None);
+        assert_eq!(resolve_coexist_consume(950, 900, true, &interact, &km, &mut state, 4100), None);
         // Capturing/settings layers still own their own keys.
         let settings = LayerState { settings_page: true, ..layers };
         assert_eq!(
@@ -440,5 +896,98 @@ mod tests {
         assert_eq!(consume_layer(ev, &ui, &km), None);
         let l0 = KeyEvent { vk: km.vk(Action::SummonOrDismiss).unwrap(), down: true, repeat: false, mods: 0 };
         assert_eq!(consume_layer(l0, &ui, &km), None);
+    }
+
+    #[test]
+    fn pad_up_is_forwarded_while_keyboard_up_is_dropped() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cfg = gamepad_cfg();
+        let pad = cfg.button("X").unwrap().pad_vk;
+        on_key(pad as u32, true, true);
+        on_key(VK_RETURN as u32, true, true);
+        let queued = take_keys();
+        assert_eq!(queued.len(), 1, "only pad-up reaches K9Host");
+        assert_eq!(queued[0].key, pad as u32);
+        assert!(queued[0].is_up);
+    }
+
+    struct PollingPort {
+        device: Option<bool>,
+        pressed: bool,
+        just_pressed: bool,
+        axis_x: f32,
+        axis_y: f32,
+    }
+
+    impl GamepadPort for PollingPort {
+        fn using_keyboard_and_mouse(&self) -> Option<bool> {
+            self.device
+        }
+        fn control(&self, _button: &str, query: GamepadQuery) -> Option<bool> {
+            match query {
+                GamepadQuery::JustPressed => Some(self.just_pressed),
+                _ => Some(self.pressed),
+            }
+        }
+        fn axis(&self, axis: &str) -> Option<f32> {
+            if axis == "LX" { Some(self.axis_x) } else { Some(self.axis_y) }
+        }
+        fn set_prompt_action(&self, _button: &str, _action_key: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn script_tick_poll_emits_device_poll_and_nav_logs() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+            gp.state = GamepadState::default();
+            gp.state.device = Device::Keyboard;
+        }
+        let port = PollingPort {
+            device: Some(false),
+            pressed: true,
+            just_pressed: true,
+            axis_x: 0.75,
+            axis_y: 0.0,
+        };
+        let km = settings::keymap();
+        let layers = LayerState { settings_page: true, ..Default::default() };
+        let poll = poll_gamepad(&port, &layers, &km, 1000, false, true, 5);
+        assert!(poll.logs.iter().any(|l| l == "input: device=gamepad active=1"));
+        assert!(poll.logs.iter().any(|l| l.starts_with("gamepad: poll action=")));
+        assert!(poll.logs.iter().any(|l| l.starts_with("gamepad: nav layer=")));
+        assert!(!poll.down_edges.is_empty());
+    }
+
+    #[test]
+    fn pause_focus_and_keyboard_device_clear_held_pad_state() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = gamepad_cfg();
+        let pad = cfg.button("X").unwrap().pad_vk;
+        {
+            let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+            gp.state = GamepadState::default();
+            gp.state.device = Device::Gamepad;
+            gp.state.press(pad, 1000);
+        }
+        let port = PollingPort { device: Some(true), pressed: false, just_pressed: false, axis_x: 0.0, axis_y: 0.0 };
+        let km = settings::keymap();
+        let poll = poll_gamepad(&port, &LayerState::default(), &km, 1100, false, true, 0);
+        assert!(poll.cleared);
+        assert!(poll.up_edges.contains(&pad));
+        assert!(poll.logs.iter().any(|l| l.starts_with("gamepad: cleared reason=")));
+
+        // Focus loss also clears hold and tells the host to release pad bits.
+        {
+            let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+            gp.state.device = Device::Gamepad;
+            gp.state.press(pad, 2000);
+        }
+        let poll = poll_gamepad(&port, &LayerState::default(), &km, 2100, false, false, 0);
+        assert!(poll.cleared);
+        assert!(poll.logs.iter().any(|l| l.contains("reason=focus_lost")));
     }
 }

@@ -40,10 +40,30 @@ pub mod legacy {
     pub mod vehicle { pub use crate::vehicle::*; }
     pub mod whistle { pub use crate::whistle::*; }
     pub mod wildlife { pub use crate::wildlife::*; }
+    pub mod appearance { pub use crate::features::appearance::*; }
     pub mod assets { pub use crate::features::assets::*; }
+    pub mod bag { pub use crate::features::bag::*; }
+    pub mod birdview { pub use crate::features::birdview::*; }
+    pub mod bond { pub use crate::features::bond::*; }
     pub mod capability { pub use crate::features::capability::*; }
+    pub mod clearance { pub use crate::features::clearance::*; }
+    pub mod fence { pub use crate::features::fence::*; }
+    pub mod interact { pub use crate::features::interact::*; }
+    pub mod interact_menu { pub use crate::features::interact_menu::*; }
+    pub mod keymap { pub use crate::features::keymap::*; }
+    pub mod mark { pub use crate::features::mark::*; }
+    pub mod mount { pub use crate::features::mount::*; }
     pub mod release { pub use crate::features::release::*; }
+    pub mod saddlebag { pub use crate::features::saddlebag::*; }
+    pub mod rename { pub use crate::features::rename::*; }
+    pub mod rename_ui { pub use crate::features::rename_ui::*; }
     pub mod settings { pub use crate::features::settings::*; }
+    pub mod companion { pub use crate::features::companion::*; }
+    pub mod mood { pub use crate::features::mood::*; }
+    pub mod outfit { pub use crate::features::outfit::*; }
+    pub mod play { pub use crate::features::play::*; }
+    pub mod r#trait { pub use crate::features::r#trait::*; }
+    pub mod gamepad { pub use crate::features::gamepad::*; }
 }
 
 /// Semantic API version; same-major / <=-minor is append-only compatible (§12.3).

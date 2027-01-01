@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "probe": {
+    "max_distance_cm": 2500,
+    "cone_half_angle_deg": 45,
+    "cooldown_ms": 1200,
+    "max_targets_per_attempt": 3,
+    "require_alive": true,
+    "require_hostile": true,
+    "min_target_hp": 1,
+    "target_types": ["hostile_ped", "suspicious_ped"]
+  },
+  "tag": {
+    "name": "pets_stealth_mark",
+    "id": 73481291,
+    "known": 1,
+    "discovered": 1
+  },
+  "native_chain": {
+    "signature_confirmed": false,
+    "calls": [
+      "ENTITY::_HAS_ENTITY_TAG",
+      "ENTITY::_ADD_ENTITY_TAG",
+      "PLAYER::_MARK_DISCOVERABLE_KNOWN",
+      "PLAYER::_MARK_DISCOVERABLE_DISCOVERED"
+    ]
+  }
+}

@@ -6,7 +6,7 @@
 //! syncs `HudState.name` / `text_set` / roster / toast. A rename of a stabled (non-active) entry
 //! writes only `bonding.dat` and never switches or mutates the active companion.
 //!
-//! Depends on existing `bonding::bonding_save` and `persist::settings_save` ( / );
+//! Depends on existing `bonding::bonding_save` and `persist::settings_save`;
 //! no new truth file and no double persistence path.
 
 use std::path::Path;
@@ -201,6 +201,102 @@ mod tests {
         assert_eq!(hud.name, "小黑");
         assert_eq!(crate::bonding::bonding_load(&dir, &settings, 3).roster.find("uid-a").unwrap().name, "小黑");
         assert_eq!(crate::persist::settings_load(&dir).name, "小黑");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingSink {
+        flushes: usize,
+        hud: Vec<String>,
+        text: Vec<String>,
+        toasts: Vec<String>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self { flushes: 0, hud: Vec::new(), text: Vec::new(), toasts: Vec::new() }
+        }
+    }
+
+    impl RenameSink for RecordingSink {
+        fn flush_active_to_roster(&mut self) { self.flushes += 1; }
+        fn set_hud_name(&mut self, name: &str) { self.hud.push(name.to_string()); }
+        fn set_text_key(&mut self, name: &str) { self.text.push(name.to_string()); }
+        fn toast(&mut self, text: &str) { self.toasts.push(text.to_string()); }
+    }
+
+    #[test]
+    fn invalid_archive_names_are_rejected_without_writes_or_commit_log() {
+        let (dir, mut bf, mut settings, mut hud) = fixture();
+        crate::bonding::bonding_save(&dir, &bf);
+        crate::persist::settings_save(&dir, &settings);
+        let before_bonding = fs::read_to_string(crate::bonding::bonding_path(&dir)).unwrap();
+        let before_settings = fs::read_to_string(crate::persist::pets_path(&dir)).unwrap();
+        let mut sink = RecordingSink::new();
+        for bad in ["阿柴\"x", "阿柴\\x", "阿柴=x", "  ", "a\nb", &"一".repeat(25)] {
+            let result = apply_rename(&dir, &mut bf, &mut settings, &mut hud, &mut sink, "uid-a", bad);
+            assert_eq!(result, Err(RenameError::InvalidName), "input={bad}");
+            // No `RenameCommit` is produced: `log_rename_commit` / `log_applied`
+            // are emitted only after canonical validation succeeds.
+            assert!(result.is_err());
+        }
+        assert_eq!(bf.roster.find("uid-a").unwrap().name, "Chop");
+        assert_eq!(settings.name, "Chop");
+        assert_eq!(hud.name, "Chop");
+        assert_eq!(fs::read_to_string(crate::bonding::bonding_path(&dir)).unwrap(), before_bonding);
+        assert_eq!(fs::read_to_string(crate::persist::pets_path(&dir)).unwrap(), before_settings);
+        assert_eq!(sink.flushes, 0);
+        assert!(sink.hud.is_empty() && sink.text.is_empty() && sink.toasts.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stabled_utf8_rename_round_trips_without_touching_active_companion() {
+        let (dir, mut bf, mut settings, mut hud) = fixture();
+        crate::bonding::bonding_save(&dir, &bf);
+        crate::persist::settings_save(&dir, &settings);
+        let before_settings = fs::read_to_string(crate::persist::pets_path(&dir)).unwrap();
+        let mut sink = RecordingSink::new();
+        let commit = apply_rename(&dir, &mut bf, &mut settings, &mut hud, &mut sink, "uid-b", "  雪球·🐕  ").unwrap();
+        assert_eq!(commit.new_name, "雪球·🐕");
+        assert!(!commit.active_renamed);
+        assert_eq!(sink.flushes, 0);
+        assert!(sink.hud.is_empty() && sink.text.is_empty() && sink.toasts.is_empty());
+        assert_eq!(settings.name, "Chop");
+        assert_eq!(hud.name, "Chop");
+        assert_eq!(bf.roster.active_uid, "uid-a");
+        assert_eq!(fs::read_to_string(crate::persist::pets_path(&dir)).unwrap(), before_settings);
+        let reloaded = crate::bonding::bonding_load(&dir, &settings, 3);
+        assert_eq!(reloaded.roster.find("uid-b").unwrap().name, "雪球·🐕");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_and_repeatable_utf8_renames_round_trip() {
+        let (dir, mut bf, mut settings, mut hud) = fixture();
+        for name in ["旺财", "小黑", "阿柴·二号", "🐕旺财"] {
+            let commit = apply_rename(&dir, &mut bf, &mut settings, &mut hud, &mut NoopSink, "uid-a", name).unwrap();
+            assert_eq!(commit.new_name, name);
+            assert_eq!(crate::bonding::bonding_load(&dir, &settings, 3).roster.find("uid-a").unwrap().name, name);
+            assert_eq!(crate::persist::settings_load(&dir).name, name);
+            apply_rename(&dir, &mut bf, &mut settings, &mut hud, &mut NoopSink, "uid-b", name).unwrap();
+            assert_eq!(bf.roster.find("uid-a").unwrap().name, name);
+            assert_eq!(bf.roster.find("uid-b").unwrap().name, name);
+            assert_ne!(bf.roster.find("uid-a").unwrap().uid, bf.roster.find("uid-b").unwrap().uid);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_uid_never_writes_or_notifies() {
+        let (dir, mut bf, mut settings, mut hud) = fixture();
+        crate::bonding::bonding_save(&dir, &bf);
+        let before = fs::read_to_string(crate::bonding::bonding_path(&dir)).unwrap();
+        let mut sink = RecordingSink::new();
+        assert_eq!(apply_rename(&dir, &mut bf, &mut settings, &mut hud, &mut sink, "missing-uid", "小黑"), Err(RenameError::UnknownUid));
+        assert_eq!(fs::read_to_string(crate::bonding::bonding_path(&dir)).unwrap(), before);
+        assert_eq!(settings.name, "Chop");
+        assert_eq!(hud.name, "Chop");
+        assert_eq!(sink.flushes, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

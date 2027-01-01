@@ -4,6 +4,8 @@
 //! fills in on every script tick. Everything the game or overlay touches goes through [`Host`];
 //! the row text and layout follow `menu.cpp` line for line.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::breeds::{breed_label, breeds_for, species_key, Breed, Species};
 use crate::hud::{HudDir, HudMode, HudSniff, HudStance, HudState};
 use crate::i18n::{lang_str, lang_toggle, tr, Language};
@@ -65,6 +67,15 @@ pub enum Row {
 
 /// `RCount`.
 pub const ROW_COUNT: usize = 21;
+
+/// One-shot rename entry signal from the L1 name row to the composition root, which owns the
+/// rename editor and the three-file transaction (`BondedPet.name` is the single truth).
+static RENAME_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Consume a pending rename entry requested by the L1 name row.
+pub fn take_rename_request() -> bool {
+    RENAME_REQUESTED.swap(false, Ordering::AcqRel)
+}
 
 impl Row {
     /// Row for a cursor index; `None` for a row `menu.cpp` refuses as unknown.
@@ -447,6 +458,7 @@ pub fn menu_tick(m: &mut MenuState, host: &mut dyn Host) {
         Some(Row::Name) => {
             if enter {
                 log("menu action: rename open");
+                RENAME_REQUESTED.store(true, Ordering::Release);
                 host.request_rename();
             } else {
                 log("menu action: name read-only");
@@ -1757,6 +1769,21 @@ mod tests {
             assert_eq!(f.settings.species, species);
             assert_eq!(f.settings.breed_id, breed);
         }
+    }
+
+    #[test]
+    fn name_row_enter_signals_rename_entry_but_left_does_not() {
+        let _ = take_rename_request();
+        let mut m = MenuState::new();
+        m.open = true;
+        m.cursor = Row::Name as usize;
+        let mut f = Fake::new();
+        tick_key(&mut m, &mut f, VK_LEFT);
+        assert!(!take_rename_request(), "left never opens the editor");
+        tick_key(&mut m, &mut f, VK_RETURN);
+        assert_eq!(f.calls.last().map(String::as_str), Some("rename_open"));
+        assert!(take_rename_request(), "Enter signals the rename editor");
+        assert!(!take_rename_request(), "signal is one-shot");
     }
 
     #[test]

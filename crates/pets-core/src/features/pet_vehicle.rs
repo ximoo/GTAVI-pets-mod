@@ -802,13 +802,13 @@ impl Pet {
         self.st.veh_open_bed = open_bed;
         self.st.veh = veh;
         self.veh_waiting = false;
-        let can_bed = bed_allowed(
-            class,
-            open_bed,
-            self.cfg.allow_truck_bed,
-            self.species(),
-            self.breed().size,
-        );
+        let caps = crate::state::active_capabilities();
+        let mut cap_logs = Vec::new();
+        let can_bed = class.has_bed() && open_bed && self.cfg.allow_truck_bed
+            && crate::vehicle::ride_zone(class, SeatKind::Bed).is_some_and(|zone| {
+                clearance::check_ride(&caps, crate::breeds::species_key(self.species()), zone, &mut cap_logs)
+            });
+        clearance::emit_logs(&cap_logs);
         let auto = self.cfg.vehicle_seat_auto && self.settings.seat_auto;
         let cands = seat_candidates(class, auto, self.settings.seat, open_bed, can_bed);
         if cands.is_empty() {

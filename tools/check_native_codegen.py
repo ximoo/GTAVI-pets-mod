@@ -120,7 +120,10 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.profile.is_file():
-        print(f"FAIL: authoritative profile unavailable: {args.profile}", file=sys.stderr)
+        print(
+            f"FAIL: authoritative profile unavailable ({args.profile.name}); check PETS_NATIVES_PROFILE",
+            file=sys.stderr,
+        )
         return 1
     profile = json.loads(args.profile.read_text(encoding="utf-8"))
     if profile.get("schema") != EXPECTED_SCHEMA or profile.get("build") != EXPECTED_BUILD:

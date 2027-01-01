@@ -75,6 +75,10 @@ pub trait Host {
     fn pet_hurt(&mut self) -> bool {
         false
     }
+    /// F7 feedback trigger: a companion play/trick/scene reaction is currently visible.
+    fn companion_play_active(&mut self) -> bool {
+        false
+    }
     /// `overlay_set_visibility(v)`: 0 shown, 1 faded, 2 hidden.
     fn set_visibility(&mut self, v: i32) {
         let _ = v;
@@ -185,6 +189,9 @@ pub fn hud_visibility_tick(vis: &mut HudVis, host: &mut dyn Host) {
             }
             if host.pet_hurt() {
                 active(now, &mut vis.active_at, &mut vis.why, "pet hurt");
+            }
+            if host.companion_play_active() {
+                active(now, &mut vis.active_at, &mut vis.why, "companion play");
             }
         }
     }
@@ -573,5 +580,33 @@ mod tests {
         );
         assert_eq!(f.health_reads, 2);
         assert_eq!(vis.read_at, 1100);
+    }
+
+    #[test]
+    fn companion_play_reaction_keeps_hud_visible() {
+        struct PlayFake {
+            now: u64,
+            play: bool,
+            vis: Vec<i32>,
+        }
+        impl Host for PlayFake {
+            fn now_ms(&mut self) -> u64 { self.now }
+            fn player_valid(&mut self) -> bool { true }
+            fn companion_play_active(&mut self) -> bool { self.play }
+            fn set_visibility(&mut self, v: i32) { self.vis.push(v); }
+        }
+        let mut vis = HudVis::new();
+        let mut f = PlayFake { now: 1000, play: false, vis: Vec::new() };
+        hud_visibility_tick(&mut vis, &mut f);
+        assert_eq!(vis.why, "start");
+        assert_eq!(f.vis.last().copied(), Some(0));
+
+        // Quiet period passes; a play reaction brings the HUD back.
+        f.now = 1000 + K_QUIET_MS + K_READ_MS;
+        f.play = true;
+        hud_visibility_tick(&mut vis, &mut f);
+        assert_eq!(vis.why, "companion play");
+        assert_eq!(vis.active_at, f.now);
+        assert_eq!(f.vis.last().copied(), Some(0));
     }
 }

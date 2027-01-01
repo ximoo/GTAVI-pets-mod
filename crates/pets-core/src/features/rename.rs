@@ -118,32 +118,41 @@ fn check_scalars(trimmed: &str) -> Result<(), NameInvalid> {
     Ok(())
 }
 
-/// `sanitize_name(raw)` (DESIGN-0.2 §3.2): trim, reject empty/control characters, 1..=24 Unicode
-/// scalars and <=72 UTF-8 bytes. Free Unicode (including CJK) is allowed; `"` and `\` are left
-/// to the caller's archive escaping policy.
+/// Canonical archive-safe validator shared by the editor and the rename transaction.
+///
+/// DESIGN-0.2 §3.2 calls for free Unicode input (trim, no empty/control, 1..=24 Unicode scalars,
+/// <=72 UTF-8 bytes). The 0.2 writers `persist.rs` `Settings::to_json` and `bonding.rs`
+/// `BondingFile::render` interpolate names without JSON/INI escaping, and `persist.rs` uses a
+/// substring JSON reader with no `\"` / `\\` unescaping, so `"`, `\` and `=` cannot round-trip.
+/// They are therefore rejected here (`NameInvalid::JsonUnsafe`) instead of being accepted by the
+/// editor and failed at save time; all other Unicode (CJK, emoji, spaces, punctuation) is allowed.
+fn check_archive(trimmed: &str) -> Result<(), NameInvalid> {
+    check_scalars(trimmed)?;
+    if trimmed.contains(['"', '\\', '=']) {
+        return Err(NameInvalid::JsonUnsafe);
+    }
+    Ok(())
+}
+
+/// `sanitize_name(raw)`: canonical validation used by both editor and transaction.
 pub fn sanitize_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    check_scalars(trimmed).ok().map(|()| trimmed.to_string())
+    check_archive(trimmed).ok().map(|()| trimmed.to_string())
 }
 
 /// Detailed validation reason for logs and HUD hints.
 pub fn sanitize_reason(raw: &str) -> Result<String, NameInvalid> {
     let trimmed = raw.trim();
-    check_scalars(trimmed)?;
+    check_archive(trimmed)?;
     Ok(trimmed.to_string())
 }
 
 /// Archive-safe validation for the current 0.2 `persist.rs` / `bonding.rs` writers.
 ///
-/// `pets.json` uses a minimal substring JSON reader (no `\"` / `\\` unescaping) and `bonding.dat`
-/// is `key=value` INI. Rejecting `"`/`\`/`=` guarantees an exact UTF-8 round-trip on both files
-/// while preserving arbitrary Unicode names (Chinese, emoji, spaces, punctuation).
+/// Same policy as [`sanitize_name`] / [`sanitize_reason`], kept as an explicit name at the
+/// transaction boundary to guarantee an exact UTF-8 round-trip on both files.
 pub fn sanitize_for_archive(raw: &str) -> Option<String> {
-    let name = sanitize_name(raw)?;
-    if name.contains(['"', '\\', '=']) {
-        return None;
-    }
-    Some(name)
+    sanitize_name(raw)
 }
 
 /// State of the rename editor.
@@ -258,8 +267,8 @@ impl RenameState {
         };
         match key {
             RenameKey::Commit => {
-                match sanitize_name(draft) {
-                    Some(name) => {
+                match sanitize_reason(draft) {
+                    Ok(name) => {
                         let chars = name.chars().count();
                         let bytes = name.len();
                         log_sanitize_ok(chars, bytes);
@@ -267,8 +276,7 @@ impl RenameState {
                         self.invalid = false;
                         RenameOutcome::Commit(name)
                     }
-                    None => {
-                        let err = sanitize_reason(draft).unwrap_err();
+                    Err(err) => {
                         log_sanitize_rejected(err.reason());
                         self.invalid = true;
                         RenameOutcome::Invalid(err)
@@ -319,7 +327,7 @@ impl RenameState {
                 RenameOutcome::Edited
             }
             RenameKey::Char(c) => {
-                if sanitize_name(&format!("{draft}{c}")).is_some() {
+                if sanitize_for_archive(&format!("{draft}{c}")).is_some() {
                     let byte = draft.char_indices().nth(*caret).map(|(i, _)| i).unwrap_or(draft.len());
                     draft.insert(byte, c);
                     *caret += 1;
@@ -411,6 +419,7 @@ pub fn log_key(vk: i32, down: bool, editing: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::VK_SPACE;
 
     #[test]
     fn sanitize_accepts_unicode_and_enforces_bounds() {
@@ -427,9 +436,10 @@ mod tests {
         assert_eq!(sanitize_reason("\t"), Err(NameInvalid::Empty));
         assert_eq!(sanitize_reason("a\nb"), Err(NameInvalid::Control));
         assert_eq!(sanitize_reason("a\u{7f}b"), Err(NameInvalid::Control));
-        assert_eq!(sanitize_name("a\"b\\c"), Some("a\"b\\c".into()));
+        assert_eq!(sanitize_name("a\"b\\c"), None);
         assert_eq!(sanitize_for_archive("阿柴\"x"), None);
         assert_eq!(sanitize_for_archive("阿柴=x"), None);
+        assert_eq!(sanitize_for_archive("阿柴\\x"), None);
         assert_eq!(sanitize_for_archive("阿柴·小黑"), Some("阿柴·小黑".into()));
     }
 
@@ -468,5 +478,122 @@ mod tests {
         assert!(matches!(st.apply_key(RenameKey::Cancel), RenameOutcome::Cancel(_)));
         assert!(!st.editing());
         assert_eq!(st.draft(), None);
+    }
+
+    fn draft_state(draft: &str) -> RenameState {
+        RenameState {
+            phase: RenamePhase::Editing {
+                target_uid: "uid-log".into(),
+                draft: draft.into(),
+                caret: draft.chars().count(),
+                origin: RenameOrigin::Menu,
+            },
+            invalid: false,
+            origin_name: "阿柴".into(),
+        }
+    }
+
+    #[test]
+    fn sanitize_reason_reports_json_unsafe_for_all_archive_chars() {
+        for bad in ["阿柴\"x", "阿柴\\x", "阿柴=x", "a\"b\\c=d"] {
+            assert_eq!(sanitize_reason(bad), Err(NameInvalid::JsonUnsafe), "input={bad}");
+            assert_eq!(NameInvalid::JsonUnsafe.reason(), "json_unsafe");
+            assert_eq!(sanitize_name(bad), None);
+            assert_eq!(sanitize_for_archive(bad), None);
+        }
+        for good in ["阿柴·小黑", "Chop 小黑", "ココ", "🐕旺财", "名字（测试）"] {
+            assert_eq!(sanitize_reason(good).as_deref(), Ok(good));
+            assert_eq!(sanitize_for_archive(good).as_deref(), Some(good));
+        }
+    }
+
+    #[test]
+    fn commit_json_unsafe_draft_stays_editing_without_success_log() {
+        for bad in ["阿柴\"x", "阿柴\\x", "阿柴=x"] {
+            let mut st = draft_state(bad);
+            let outcome = st.apply_key(RenameKey::Commit);
+            assert_eq!(outcome, RenameOutcome::Invalid(NameInvalid::JsonUnsafe), "input={bad}");
+            assert!(st.editing(), "invalid draft must stay in Editing: {bad}");
+            assert!(st.invalid);
+            assert_eq!(st.draft(), Some(bad));
+            // The exact design commit log `log_rename_commit` is emitted only on
+            // `RenameOutcome::Commit` (see `RenameUi::on_key`); `Invalid` emits no success log.
+            assert!(!matches!(outcome, RenameOutcome::Commit(_)));
+            assert_eq!(sanitize_reason(bad), Err(NameInvalid::JsonUnsafe));
+        }
+    }
+
+    #[test]
+    fn char_input_rejects_archive_chars_and_keeps_utf8_draft() {
+        let mut st = RenameState::new();
+        st.begin(RenameOrigin::L1Roster, "uid-4", "阿柴");
+        for (ch, expected) in [('"', "阿柴"), ('\\', "阿柴"), ('=', "阿柴"), ('小', "阿柴小"), ('·', "阿柴小·"), ('🐕', "阿柴小·🐕")] {
+            assert_eq!(st.apply_key(RenameKey::Char(ch)), RenameOutcome::Edited);
+            assert_eq!(st.draft(), Some(expected), "char={ch}");
+        }
+        assert_eq!(st.caret(), 5);
+        assert_eq!(st.caret_byte(), "阿柴小·🐕".len());
+        assert_eq!(st.apply_key(RenameKey::Commit), RenameOutcome::Commit("阿柴小·🐕".into()));
+        assert_eq!(sanitize_for_archive("阿柴小·🐕").as_deref(), Some("阿柴小·🐕"));
+    }
+
+    #[test]
+    fn utf8_round_trip_preserves_cjk_emoji_and_spaces() {
+        for name in ["小黑", "阿柴·旺财", "Chop 小黑", "ココ", "🐕旺财", "名字（测试）", "A".repeat(24).as_str()] {
+            assert_eq!(sanitize_for_archive(name).as_deref(), Some(name));
+            assert_eq!(sanitize_reason(name).as_deref(), Ok(name));
+            assert_eq!(sanitize_for_archive(name.trim()).as_deref(), Some(name));
+            assert!(name.len() <= UTF8_BYTE_BOUND && name.chars().count() <= UTF8_SCALAR_BOUND);
+        }
+    }
+
+    #[test]
+    fn caret_navigation_and_repeat_swallowing_do_not_corrupt_utf8() {
+        let mut st = RenameState::new();
+        st.begin(RenameOrigin::Menu, "uid-5", "阿柴");
+        assert_eq!(st.apply_key(RenameKey::Left), RenameOutcome::Edited);
+        assert_eq!(st.caret(), 1);
+        assert_eq!(st.apply_key(RenameKey::Char('小')), RenameOutcome::Edited);
+        assert_eq!(st.draft(), Some("阿小柴"));
+        assert_eq!(st.apply_key(RenameKey::Home), RenameOutcome::Edited);
+        assert_eq!(st.apply_key(RenameKey::Delete), RenameOutcome::Edited);
+        assert_eq!(st.draft(), Some("小柴"));
+        assert_eq!(st.apply_key(RenameKey::End), RenameOutcome::Edited);
+        assert_eq!(st.apply_key(RenameKey::Backspace), RenameOutcome::Edited);
+        assert_eq!(st.draft(), Some("小"));
+        assert_eq!(st.consume_raw(VK_RETURN, None, true, true), RenameOutcome::Edited);
+        assert!(st.editing());
+        assert_eq!(st.consume_raw(VK_RETURN, None, false, false), RenameOutcome::Edited);
+        assert!(st.editing());
+        assert_eq!(st.apply_key(RenameKey::Commit), RenameOutcome::Commit("小".into()));
+    }
+
+    #[test]
+    fn map_key_filters_control_chars_and_maps_semantic_actions() {
+        assert_eq!(map_key(VK_RETURN, Some('中'), true), Some(RenameKey::Commit));
+        assert_eq!(map_key(VK_ESCAPE, None, true), Some(RenameKey::Cancel));
+        assert_eq!(map_key(VK_LEFT, None, true), Some(RenameKey::Left));
+        assert_eq!(map_key(VK_RIGHT, None, true), Some(RenameKey::Right));
+        assert_eq!(map_key(VK_BACK, None, true), Some(RenameKey::Backspace));
+        assert_eq!(map_key(VK_DELETE, None, true), Some(RenameKey::Delete));
+        assert_eq!(map_key(VK_SPACE, Some('中'), true), Some(RenameKey::Char('中')));
+        assert_eq!(map_key(VK_SPACE, Some('\n'), true), None);
+        assert_eq!(map_key(VK_SPACE, None, false), None);
+    }
+
+    #[test]
+    fn cancel_log_and_open_log_keep_origin_and_uid() {
+        let mut st = RenameState::new();
+        let open = st.begin(RenameOrigin::L2Roster, "uid-6", "阿柴");
+        assert_eq!(open, "k9: rename: editor open origin=阿柴 uid=uid-6");
+        assert_eq!(st.origin(), Some(RenameOrigin::L2Roster));
+        assert_eq!(st.origin_name, "阿柴");
+        assert_eq!(st.apply_key(RenameKey::Char('小')), RenameOutcome::Edited);
+        match st.apply_key(RenameKey::Cancel) {
+            RenameOutcome::Cancel(log) => assert_eq!(log, "k9: rename: cancelled draft=阿柴小 origin=阿柴"),
+            other => panic!("expected Cancel, got {other:?}"),
+        }
+        assert_eq!(st.origin(), None);
+        assert_eq!(st.apply_key(RenameKey::Commit), RenameOutcome::PassThrough);
     }
 }

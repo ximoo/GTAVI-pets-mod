@@ -7,7 +7,7 @@
 //! Creates / destroys / polls the 3-tab native Settings page on the script tick thread only.
 
 use std::ffi::CString;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use pets_abi::{
     gated_field_present, missing_gated_fields, vise_gameui_api_v1,
@@ -57,11 +57,8 @@ impl GameUiTable {
     }
 
     pub fn log_absent_fields(&self) {
-        let mut logged = std::collections::HashSet::new();
         for name in &self.absent {
-            if logged.insert(*name) {
-                log_line(&format!("gameui: field absent {name}"));
-            }
+            log_absent_once(*name);
         }
     }
 
@@ -74,6 +71,16 @@ impl GameUiTable {
 }
 
 static TABLE: OnceLock<Option<&'static GameUiTable>> = OnceLock::new();
+
+/// Emit `gameui: field absent <name>` at most once per field, even on a narrow table that
+/// is polled every tick.
+fn log_absent_once(name: &'static str) {
+    static LOGGED: OnceLock<Mutex<std::collections::HashSet<&'static str>>> = OnceLock::new();
+    let set = LOGGED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if set.lock().unwrap_or_else(|e| e.into_inner()).insert(name) {
+        log_line(&format!("gameui: field absent {name}"));
+    }
+}
 
 /// Pure validation of a filled GameUI table: version, availability and status text.
 pub fn validate_table(api: &vise_gameui_api_v1) -> Result<String, String> {
@@ -150,7 +157,7 @@ pub fn probe() -> Option<&'static GameUiTable> {
                     api.size, api.version, api.available
                 ));
                 for name in missing_gated_fields(api) {
-                    log_line(&format!("gameui: field absent {name}"));
+                    log_absent_once(name);
                 }
             }
             table
@@ -200,7 +207,7 @@ fn cstr(s: &str) -> Option<CString> {
 }
 
 /// Row descriptor builder: every field required by the row is size-gated first.
-fn row_desc(
+pub fn row_desc(
     table: &GameUiTable,
     kind: u32,
     label: *const u8,
@@ -239,13 +246,13 @@ fn row_desc(
 macro_rules! gated_call {
     ($table:expr, $field:ident, $call:expr) => {{
         if !pets_abi::has_field!($table.api, $field) {
-            log_line(&format!("gameui: field absent {}", stringify!($field)));
+            log_absent_once(stringify!($field));
             false
         } else {
             match $table.api.$field {
                 Some(f) => $call(f) == VISE_OK,
                 None => {
-                    log_line(&format!("gameui: field absent {}", stringify!($field)));
+                    log_absent_once(stringify!($field));
                     false
                 }
             }
@@ -300,12 +307,11 @@ pub fn create_page(title: &str, tab_labels: &[&str; 3], section_labels: &[&str; 
     if out.tabs.len() != 3 || out.sections.len() != 3 {
         return out;
     }
-    let mut logged_absent = std::collections::HashSet::new();
     for spec in rows {
         if spec.required_fields.iter().any(|f| !table.present(f)) {
             for f in spec.required_fields {
-                if !table.present(f) && logged_absent.insert(*f) {
-                    log_line(&format!("gameui: field absent {f}"));
+                if !table.present(f) {
+                    log_absent_once(*f);
                 }
             }
             continue;
@@ -418,7 +424,7 @@ pub fn open_page(page_id: u32) -> bool {
 pub fn is_open(page_id: u32) -> bool {
     let Some(table) = TABLE.get().and_then(|t| t.as_ref()) else { return false };
     if !pets_abi::has_field!(table.api, settings_page_is_open) {
-        log_line("gameui: field absent settings_page_is_open");
+        log_absent_once("settings_page_is_open");
         return false;
     }
     let Some(f) = table.api.settings_page_is_open else { return false };
@@ -431,7 +437,7 @@ pub fn is_open(page_id: u32) -> bool {
 pub fn focused_row(page_id: u32) -> Option<u32> {
     let table = TABLE.get().and_then(|t| t.as_ref())?;
     if !pets_abi::has_field!(table.api, settings_page_get_focused_row) {
-        log_line("gameui: field absent settings_page_get_focused_row");
+        log_absent_once("settings_page_get_focused_row");
         return None;
     }
     let f = table.api.settings_page_get_focused_row?;
@@ -452,7 +458,7 @@ pub fn select_tab(page_id: u32, tab_id: u32) -> bool {
 pub fn poll_row(native_id: u32) -> Option<(i32, f32, bool)> {
     let table = TABLE.get().and_then(|t| t.as_ref())?;
     if !pets_abi::has_field!(table.api, settings_page_row_poll) {
-        log_line("gameui: field absent settings_page_row_poll");
+        log_absent_once("settings_page_row_poll");
         return None;
     }
     let f = table.api.settings_page_row_poll?;
@@ -492,7 +498,7 @@ pub fn set_visible_when(row_id: u32, controller_id: u32, min: i32, max: i32) -> 
 pub fn text_key(text: &str) -> Option<u32> {
     let table = TABLE.get().and_then(|t| t.as_ref())?;
     if !pets_abi::has_field!(table.api, text_key) {
-        log_line("gameui: field absent text_key");
+        log_absent_once("text_key");
         return None;
     }
     let f = table.api.text_key?;
@@ -604,6 +610,35 @@ mod tests {
         assert_eq!(h.declared_id(42), Some(1100));
         assert_eq!(h.native_id(1300), Some(99));
         assert_eq!(h.native_id(9999), None);
+    }
+
+    #[test]
+    fn row_desc_carries_saved_initial_value() {
+        let mut api = zeroed_api();
+        api.size = std::mem::size_of::<vise_gameui_api_v1>() as u32;
+        api.version = VISE_GAMEUI_API_VERSION;
+        api.available = 1;
+        let api: &'static vise_gameui_api_v1 = Box::leak(Box::new(api));
+        let table = GameUiTable { api, status: String::new(), absent: Vec::new() };
+        let text = cstr("Enable pet").unwrap();
+        let desc = row_desc(
+            &table, VISE_SETTINGS_ROW_BOOL, text.as_ptr() as *const u8,
+            text.as_ptr() as *const u8, 0, 0, 1, 1, 1,
+        ).expect("full table allows row_desc");
+        assert_eq!(desc.int_value, 0, "saved 0 must reach row_desc, not default 1");
+        assert_eq!(desc.int_default, 1);
+    }
+
+    #[test]
+    fn field_absent_log_is_deduplicated() {
+        let dir = std::env::temp_dir().join(format!("pets-gui-log-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        crate::open_log(&dir);
+        let probe = "settings_page_row_poll_dedup_probe";
+        log_absent_once(probe);
+        log_absent_once(probe);
+        let text = std::fs::read_to_string(dir.join("GTA-VI-PETs.log")).unwrap_or_default();
+        assert_eq!(text.matches(&format!("gameui: field absent {probe}")).count(), 1);
     }
 
     #[test]

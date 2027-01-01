@@ -191,6 +191,20 @@ pub fn init(dir: &Path, mod_version: &str) -> &'static AssetCatalog {
     CATALOG.get_or_init(|| catalog)
 }
 
+/// Inject the disk-loaded `AssetCatalog` capability table into the process-wide state slot
+/// so `state::active_capabilities()` and the catalog share one truth.
+pub fn inject_capabilities(catalog: &AssetCatalog) -> String {
+    let expected = catalog.capabilities();
+    pets_core::state::set_active_capabilities(expected.clone());
+    let active = pets_core::state::active_capabilities();
+    format!(
+        "capabilities: injected schema={} entries={} matches_catalog={}",
+        active.schema_version,
+        active.len(),
+        &active == expected
+    )
+}
+
 /// Single `AssetProvider` instance for the running plugin, once initialized.
 pub fn catalog() -> Option<&'static AssetCatalog> {
     CATALOG.get()
@@ -216,7 +230,7 @@ mod tests {
 
     #[test]
     fn path_guard_blocks_traversal_and_packages() {
-        let base = Path::new("D:/GTV/Victory/GTA-VI-PETs");
+        let base = Path::new("fixtures/pets-assets");
         assert_eq!(safe_pack_path(base, "assets/outfits/custom.json"),
             Some(base.join("assets/outfits/custom.json")));
         assert_eq!(safe_pack_path(base, "../secret.json"), None);

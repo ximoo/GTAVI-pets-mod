@@ -1,1 +1,51 @@
-{"author":"GTA-VI-PETs","content_hash":"sha256:09794f89bae978217253032fd4f5ecc1a2734a0cd8ed578a7f7b5e467408e2bf","entries":[{"asset_path":null,"constraints":{"t3_verified":false},"display_key":"asset.pets.audio.bark","enabled":true,"id":"pets.audio.bark","kind":"audio","native_refs":{},"source":"native","species":["dog"]},{"asset_path":null,"constraints":{"t3_verified":false},"display_key":"asset.pets.audio.whimper","enabled":true,"id":"pets.audio.whimper","kind":"audio","native_refs":{},"source":"native","species":["dog"]}],"min_mod_version":"0.1.0","pack_id":"pets.embedded.audio","schema_version":1,"version":"0.1.0"}
+{
+  "author": "GTA-VI-PETs",
+  "content_hash": "sha256:008683ac718a45602095e374a9726658169564122968114feeeae2ce65bd8028",
+  "entries": [
+    {
+      "asset_path": null,
+      "constraints": {
+        "t3_verified": false,
+        "hash_source": "dispatch_native",
+        "native_symbol": "AUDIO::PLAY_SOUND",
+        "keys": {
+          "pets.audio.bark": "0x2DD645A598C57886",
+          "pets.audio.play.chase": "0x2DD645A598C57886",
+          "pets.audio.play.jump": "0x2DD645A598C57886",
+          "pets.audio.play.fetch": "0x2DD645A598C57886"
+        }
+      },
+      "display_key": "asset.pets.audio.bark",
+      "enabled": true,
+      "id": "pets.audio.bark",
+      "kind": "audio",
+      "native_refs": { "audio_hash": "0x2DD645A598C57886" },
+      "source": "native",
+      "species": ["dog", "cat", "bird", "horse", "alligator", "wildlife"]
+    },
+    {
+      "asset_path": null,
+      "constraints": {
+        "t3_verified": false,
+        "hash_source": "dispatch_native",
+        "native_symbol": "AUDIO::PLAY_PED_AMBIENT_SPEECH_NATIVE",
+        "keys": {
+          "pets.audio.whimper": "0xD72BDB9D71FB0122",
+          "pets.audio.play.sit": "0xD72BDB9D71FB0122",
+          "pets.audio.play.sniff": "0xD72BDB9D71FB0122"
+        }
+      },
+      "display_key": "asset.pets.audio.whimper",
+      "enabled": true,
+      "id": "pets.audio.whimper",
+      "kind": "audio",
+      "native_refs": { "audio_hash": "0xD72BDB9D71FB0122" },
+      "source": "native",
+      "species": ["dog", "cat", "bird", "horse", "alligator", "wildlife"]
+    }
+  ],
+  "min_mod_version": "0.1.0",
+  "pack_id": "pets.embedded.audio",
+  "schema_version": 1,
+  "version": "0.1.0"
+}

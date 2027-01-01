@@ -21,8 +21,9 @@ use crate::i18n::{name_presets, tr, Language};
 use crate::looks;
 use crate::persist::{legacy_language_from_json, settings_save_active_view, Settings};
 use crate::wildlife;
+use crate::features::clearance;
 use crate::vehicle::{
-    bed_allowed, bed_anchor, classify_from_probe, default_seat, model_lookup, next_seat,
+    bed_anchor, classify_from_probe, default_seat, model_lookup, next_seat,
     seat_candidates, BedShape, BoneProbe, SeatKind, SeatOffsets, VehicleClass, WheelAnchors,
     CLASS_RECHECK_MS,
 };
@@ -626,6 +627,13 @@ pub struct Pet {
     // orphans
     pub orphans: [Ped; K_ORPHAN_CAP],
     pub orphan_n: usize,
+
+    // companion runtime loop (F1-F7, §4 / §5.4)
+    pub companion: Option<crate::features::companion::CompanionState>,
+    pub companion_player_in_vehicle: bool,
+    pub companion_interior: i32,
+    pub companion_play: Option<crate::features::play::PlaySession>,
+    pub companion_play_at: u64,
 }
 
 impl Default for Pet {
@@ -853,6 +861,11 @@ impl Default for Pet {
             veh_waiting: false,
             orphans: [Ped::default(); K_ORPHAN_CAP],
             orphan_n: 0,
+            companion: None,
+            companion_player_in_vehicle: false,
+            companion_interior: 0,
+            companion_play: None,
+            companion_play_at: 0,
         }
     }
 }
@@ -960,6 +973,37 @@ impl Pet {
 
     fn species(&self) -> Species {
         self.settings.species_enum()
+    }
+
+    /// Data-driven species key for capability matrix lookups (§2.5). Reads the persisted key so
+    /// matrix rows beyond the legacy enum resolve without any species-specific business branch.
+    fn capability_species_key(&self) -> &str {
+        let key = self.settings.species.trim();
+        if !key.is_empty() {
+            key
+        } else {
+            crate::breeds::species_key(self.species())
+        }
+    }
+
+    /// §2.5 / §5.7 hard gate: read the single process-wide capability table, never a species branch.
+    fn attack_capability_decision(&self) -> crate::features::capability::Decision {
+        let caps = crate::state::active_capabilities();
+        let species = self.capability_species_key();
+        crate::features::capability::allow(
+            &caps,
+            species,
+            crate::features::capability::Action::Attack,
+        )
+    }
+
+    fn log_attack_capability_denied(&mut self, host: &mut dyn Host) {
+        let species = self.capability_species_key();
+        let line = self.attack_capability_decision()
+            .log_line(species, crate::features::capability::Action::Attack);
+        logf!("{line}");
+        let text = tr(self.lang(), "status_staying").to_string();
+        self.toast(host, &text);
     }
 
 
@@ -1944,6 +1988,7 @@ impl Pet {
         self.fallback_idx = -1;
         self.apply_follow(host);
         self.sync_active_roster();
+        self.ensure_companion_state();
         logf!(
             "pet op -> Ready (dismiss locked {} ms) a={:016X} b={:016X}",
             K_OP_COOLDOWN_MS,
@@ -1998,6 +2043,7 @@ impl Pet {
         self.data_dir = dir;
         if self.data_dir.is_some() && !had {
             self.load_bonding();
+            self.ensure_companion_state();
         }
     }
 
@@ -2011,7 +2057,9 @@ impl Pet {
         let _ = settings_save_active_view(&dir, &self.settings);
         self.sync_active_roster();
         let file = BondingFile { tuning: self.bond_cfg, roster: self.roster.clone() };
-        if !bonding_save(&dir, &file) {
+        let path = crate::bonding::bonding_path(&dir);
+        let rendered = crate::features::r#trait::preserve_traits(&path, &file.render());
+        if !crate::persist::write_atomic(&path, &rendered) {
             logf!("bonding: save failed");
         }
         self.dirty = false;
@@ -2020,6 +2068,195 @@ impl Pet {
             self.settings.lang,
             self.settings.breed_id
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Companion loop runtime wiring (§4 F1-F7, §5.4)
+    // -----------------------------------------------------------------------
+
+    /// Active archive entry overlaid with the live bond/needs state; `None` without a roster pet.
+    fn companion_archive(&self) -> Option<crate::bonding::BondedPet> {
+        let uid = if self.st.uid.is_empty() {
+            self.roster.active_uid.as_str()
+        } else {
+            self.st.uid.as_str()
+        };
+        let mut pet = self.roster.find(uid).cloned()?;
+        pet.bond_level = self.st.bond_level.min(3);
+        pet.bond_xp = self.st.bond_xp;
+        pet.hunger = self.settings.hunger;
+        pet.affection = self.settings.affection;
+        Some(pet)
+    }
+
+    /// Initialize / refresh the runtime companion profile from `bonding.dat` (F1 trait persistence).
+    fn ensure_companion_state(&mut self) {
+        let Some(archive) = self.companion_archive() else {
+            return;
+        };
+        let same_uid = self.companion.as_ref().is_some_and(|c| c.uid == archive.uid);
+        if same_uid {
+            return;
+        }
+        let path = self.data_dir.as_ref().map(|d| crate::bonding::bonding_path(d));
+        let state = crate::features::companion::CompanionState::from_pet_in(&archive, path.as_deref());
+        logf!(
+            "companion: profile ready uid={} trait={} mood={}",
+            archive.uid,
+            state.trait_type.key(),
+            state.mood.key()
+        );
+        self.companion = Some(state);
+    }
+
+    /// F5: react to real world-state transitions under the capability matrix. Without a verified
+    /// native playback receipt the reaction logs `anim_unverified` and never grants XP.
+    fn tick_companion_scene(&mut self, host: &mut dyn Host) {
+        let player = host.player_ped();
+        if !player.valid() {
+            return;
+        }
+        let in_vehicle = host.in_any_vehicle(player);
+        let interior = host.interior_of(player);
+        let scene = if in_vehicle && !self.companion_player_in_vehicle {
+            Some(crate::features::companion::SceneEvent::EnterVehicle)
+        } else if !in_vehicle && self.companion_player_in_vehicle {
+            Some(crate::features::companion::SceneEvent::ExitVehicle)
+        } else if interior != 0 && self.companion_interior == 0 {
+            Some(crate::features::companion::SceneEvent::EnterInterior)
+        } else {
+            None
+        };
+        self.companion_player_in_vehicle = in_vehicle;
+        self.companion_interior = interior;
+        let Some(scene) = scene else { return };
+
+        self.ensure_companion_state();
+        let Some(archive) = self.companion_archive() else { return };
+        let species = self.capability_species_key().to_owned();
+        let Some(companion) = self.companion.as_mut() else { return };
+        let caps = crate::state::active_capabilities();
+        let catalog = crate::features::assets::AssetCatalog::load_embedded();
+        let constraints = crate::features::r#trait::ManifestConstraints::from_embedded();
+        let tuning = crate::features::r#trait::CompanionTuning::from_embedded();
+        let reaction = crate::features::companion::react_to_scene(
+            &caps,
+            &catalog,
+            &catalog,
+            &constraints,
+            &species,
+            scene,
+            companion.trait_type,
+            companion.mood,
+            &tuning,
+            false,
+        );
+        for line in &reaction.logs {
+            logf!("{line}");
+        }
+        let feedback = companion.on_scene_with_pet(&archive, &reaction);
+        logf!("{}", feedback.log);
+    }
+
+    /// §5.4: enter a declarative `PlaySession` from an existing play / sit / chase trigger.
+    fn begin_companion_play(&mut self, kind: crate::features::play::PlayKind) {
+        let catalog = crate::features::assets::AssetCatalog::load_embedded();
+        let constraints = crate::features::r#trait::ManifestConstraints::from_embedded();
+        let play_catalog = crate::features::play::PlayCatalog::load(&catalog, &constraints);
+        self.begin_companion_play_with(kind, &play_catalog);
+    }
+
+    fn begin_companion_play_with(
+        &mut self,
+        kind: crate::features::play::PlayKind,
+        play_catalog: &crate::features::play::PlayCatalog,
+    ) {
+        self.ensure_companion_state();
+        let Some(companion) = self.companion.as_ref() else { return };
+        let caps = crate::state::active_capabilities();
+        match crate::features::play::PlaySession::begin(
+            self.capability_species_key(),
+            kind,
+            companion.trait_type,
+            companion.mood,
+            self.script_ms,
+            &play_catalog,
+            &caps,
+        ) {
+            Ok(session) => {
+                for line in &session.logs {
+                    logf!("{line}");
+                }
+                self.companion_play = Some(session);
+                self.companion_play_at = 0;
+            }
+            Err(crate::features::play::PlayError::CapabilityDenied(line)) => logf!("{line}"),
+            Err(crate::features::play::PlayError::NoAnim { kind }) => {
+                logf!("play: begin refused reason=no_anim kind={kind}");
+            }
+            Err(err) => logf!("play: begin refused reason={err:?}"),
+        }
+    }
+
+    /// §5.4: resolve the animation receipt and write back `bond_xp` / `affection` only on `ok=1`.
+    fn tick_companion_play(&mut self, host: &mut dyn Host, now: u64) {
+        let Some(mut session) = self.companion_play.clone() else { return };
+        if self.companion_play_at == 0 {
+            self.companion_play_at = now;
+        }
+        let duration = (session.option.duration_ms.max(0) as u64).min(u32::MAX as u64);
+        if now.saturating_sub(self.companion_play_at) < duration {
+            return;
+        }
+        self.companion_play = None;
+        self.companion_play_at = 0;
+        // Real receipt gate: signed manifest verification plus a fault-free native window.
+        let ok = session.option.t3_verified
+            && session.option.t4_verified
+            && host.native_last_fault() == 0;
+        let outcome = session.anim(ok);
+        for line in &outcome.logs {
+            logf!("{line}");
+        }
+        if outcome.fallback_follow {
+            self.apply_follow(host);
+        }
+        if outcome.reward.is_none() {
+            return;
+        }
+
+        self.ensure_companion_state();
+        let Some(mut archive) = self.companion_archive() else { return };
+        let tuning = crate::features::r#trait::CompanionTuning::from_embedded();
+        let mut needs = self.companion.as_ref().map(|c| c.needs.clone())
+            .unwrap_or_else(|| crate::features::mood::Needs::from_pet(&archive));
+        let award = session.apply_reward(&mut archive, &mut needs, &tuning);
+        self.st.bond_level = archive.bond_level.min(3);
+        self.st.bond_xp = archive.bond_xp;
+        self.settings.bond_level = self.st.bond_level as i32;
+        self.settings.bond_xp = self.st.bond_xp as i32;
+        self.settings.hunger = archive.hunger;
+        self.settings.affection = archive.affection;
+        let mut feedback_line = None;
+        if let Some(companion) = self.companion.as_mut() {
+            companion.mood = needs.mood(&tuning);
+            companion.needs = needs;
+            if let Some(award) = award {
+                if let Some(fb) = companion.on_bond_award(&archive, &award) {
+                    feedback_line = Some(fb.log);
+                    if award.leveled_up {
+                        logf!("{}", crate::features::companion::log_bond_up(
+                            &archive.uid, &archive.name, award.level_after));
+                    }
+                }
+            }
+        }
+        if let Some(line) = feedback_line {
+            logf!("{line}");
+        }
+        if self.data_dir.is_some() {
+            self.save_now();
+        }
     }
 
     /// `pet_apply_config`.
@@ -2086,6 +2323,7 @@ impl Pet {
                 self.settings.name = p.name;
             }
         }
+        self.ensure_companion_state();
     }
 
     /// `pet_cycle_breed`.
@@ -2424,13 +2662,13 @@ impl Pet {
         self.ride_sat_well = false;
         let veh = self.st.veh;
         let (class, open_bed) = self.resolve_vehicle_class(host, veh);
-        let can_bed = bed_allowed(
-            class,
-            open_bed,
-            self.cfg.allow_truck_bed,
-            self.species(),
-            self.breed().size,
-        );
+        let caps = crate::state::active_capabilities();
+        let mut cap_logs = Vec::new();
+        let can_bed = class.has_bed() && open_bed && self.cfg.allow_truck_bed
+            && crate::vehicle::ride_zone(class, SeatKind::Bed).is_some_and(|zone| {
+                clearance::check_ride(&caps, crate::breeds::species_key(self.species()), zone, &mut cap_logs)
+            });
+        clearance::emit_logs(&cap_logs);
         let auto = self.cfg.vehicle_seat_auto && self.settings.seat_auto;
         let all = seat_candidates(class, auto, self.settings.seat, open_bed, can_bed);
         if all.len() <= 1 {
@@ -2540,6 +2778,7 @@ impl Pet {
         self.sit_down(host);
         self.st.mode = Mode::Staying;
         self.st.status = tr(self.lang(), "status_staying").to_string();
+        self.begin_companion_play(crate::features::play::PlayKind::Sit);
     }
 
     /// `pet_cmd_come`.
@@ -3656,6 +3895,9 @@ impl Pet {
     // -----------------------------------------------------------------------
 
     fn arm_pet_for_lethal_combat(&mut self, host: &mut dyn Host) {
+        if !self.attack_capability_decision().allowed {
+            return;
+        }
         if self.attack_armed {
             return;
         }
@@ -3670,6 +3912,9 @@ impl Pet {
     }
 
     fn issue_attack_tasks(&mut self, host: &mut dyn Host, t: Entity, initial: bool) {
+        if !self.attack_capability_decision().allowed {
+            return;
+        }
         let pc = host.coords(self.st.ped);
         let tc = host.coords(t);
         let d = dist3(pc, tc);
@@ -3871,6 +4116,10 @@ impl Pet {
     }
 
     fn start_attack(&mut self, host: &mut dyn Host, t: Entity, src: &str, automatic: bool) {
+        if !self.attack_capability_decision().allowed {
+            self.log_attack_capability_denied(host);
+            return;
+        }
         if self.rise != Rise::None {
             self.stand_now(host);
         }
@@ -3939,6 +4188,11 @@ impl Pet {
 
     /// `pet_cmd_attack`.
     pub fn cmd_attack(&mut self, host: &mut dyn Host, aimed_only: bool) {
+        if !self.attack_capability_decision().allowed {
+            self.attack_wanted_until = 0;
+            self.log_attack_capability_denied(host);
+            return;
+        }
         if !self.cmds_allowed(host) {
             let al = self.alive(host);
             logf!("attack: refused — op={} alive={}", self.op as i32, al as i32);
@@ -4233,6 +4487,11 @@ impl Pet {
         if self.attack_wanted_until == 0 {
             return;
         }
+        if !self.attack_capability_decision().allowed {
+            self.attack_wanted_until = 0;
+            self.log_attack_capability_denied(host);
+            return;
+        }
         let now = host.now_ms();
         let allowed = self.cmds_allowed(host);
         if !allowed
@@ -4334,6 +4593,7 @@ impl Pet {
             self.reset_hand();
             self.play_settle(host);
             logf!("play: on");
+            self.begin_companion_play(crate::features::play::PlayKind::Chase);
         }
         let h = host.joaat("weapon_sports_flying_disc");
         let player = host.player_ped();
@@ -4664,6 +4924,7 @@ impl Pet {
         self.st.far_since = 0;
         self.st.status = tr(self.lang(), "status_roaming").to_string();
         self.status_toast(host);
+        self.begin_companion_play(crate::features::play::PlayKind::Chase);
     }
 
     /// `pet_cmd_carry`.
@@ -5446,6 +5707,9 @@ impl Pet {
                 }
             }
         }
+        if let Some(feedback) = self.companion.as_ref().and_then(|c| c.feedback.as_ref()) {
+            crate::hud::hud_apply_companion_feedback(&mut hud, &feedback.hud_label(lang), false);
+        }
         hud
     }
 
@@ -5577,6 +5841,10 @@ impl Pet {
             if self.st.mode != Mode::Dismissed {
                 self.settings.hunger = 0.0f32.max(self.settings.hunger - dt / 12.0);
                 self.settings.affection = 0.0f32.max(self.settings.affection - dt / 20.0);
+                if let Some(companion) = self.companion.as_mut() {
+                    let tuning = crate::features::r#trait::CompanionTuning::from_embedded();
+                    companion.tick(dt, &tuning);
+                }
             }
         }
 
@@ -5584,6 +5852,9 @@ impl Pet {
             self.set_prompt_clear(host);
             return;
         }
+
+        self.ensure_companion_state();
+        self.tick_companion_scene(host);
 
         if self.st.carried {
             let player = host.player_ped();
@@ -5624,6 +5895,7 @@ impl Pet {
         self.tick_home(host);
         self.tick_play(host);
         self.tick_roam(host, now);
+        self.tick_companion_play(host, now);
         self.tick_prompt(host, now);
 
         if !self.cfg.real_follow
@@ -5644,12 +5916,43 @@ impl Pet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::breeds::breed_default_dog;
+    use crate::ports_assets::Json;
     use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
 
     type Key = (u64, u64);
 
     fn key(e: Entity) -> Key {
         (e.a, e.b)
+    }
+
+    thread_local! {
+        static THREAD_LOGS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn capture_test_log(line: &str) {
+        THREAD_LOGS.with(|logs| logs.borrow_mut().push(line.to_owned()));
+    }
+
+    fn take_test_logs() -> Vec<String> {
+        THREAD_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
+    }
+
+    /// Isolate the global log sink from unrelated parallel tests that install their own sink.
+    fn capture_logs_around(mut f: impl FnMut()) -> Vec<String> {
+        for _ in 0..8 {
+            let _ = take_test_logs();
+            crate::set_logger(capture_test_log);
+            f();
+            let logs = take_test_logs();
+            if !logs.is_empty() {
+                return logs;
+            }
+            std::thread::yield_now();
+        }
+        Vec::new()
     }
 
     #[derive(Default)]
@@ -9723,6 +10026,200 @@ mod tests {
         assert_eq!(p.op, PetOp::Releasing);
         assert_eq!(h.calls_like("delete_entity("), 0);
         assert!(h.exists.contains(&key(ped)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn companion_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pets-companion-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp data dir");
+        dir
+    }
+
+    fn companion_archive_file(dir: &Path) -> PathBuf {
+        crate::bonding::bonding_path(dir)
+    }
+
+    fn write_companion_archive(dir: &Path) -> BondedPet {
+        let pet = BondedPet::new_world_adopt(
+            "companion-1".to_owned(),
+            "Buddy".to_owned(),
+            Species::Dog,
+            breed_default_dog().id.to_owned(),
+            0,
+            0,
+            0,
+        );
+        let file = BondingFile {
+            tuning: BondTuning::default(),
+            roster: Roster {
+                pets: vec![pet.clone()],
+                active_uid: pet.uid.clone(),
+                max: 3,
+            },
+        };
+        assert!(bonding_save(dir, &file));
+        pet
+    }
+
+    #[test]
+    fn horse_attack_is_hard_denied_in_cmd_and_wanted_tick_without_combat_natives() {
+        let _guard = crate::state::tests::CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::state::set_active_capabilities(crate::features::capability::CapabilityTable::embedded());
+        let denial = "capability: denied species=horse action=attack reason=no_attack";
+        let (mut p, mut h, ped) = ready_pair();
+        p.settings.species = "horse".to_owned();
+        let t = Ped::new(0x9001, 0x9002);
+        h.add_target(t, Vector3::make(3.0, 0.0, 0.0), 100, 100);
+        h.coords.insert(key(ped), Vector3::make(2.0, 0.0, 0.0));
+        h.free_aim = true;
+        h.free_aim_target = Some(t);
+        h.now = 1000;
+        p.script_ms = 1000;
+        let logs = capture_logs_around(|| p.cmd_attack(&mut h, false));
+        assert_eq!(p.st.mode, Mode::Following);
+        assert_eq!(p.attack_wanted_until, 0);
+        assert!(!h.calls.iter().any(|c| c.contains("task_combat(")));
+        assert!(logs.iter().any(|l| l == denial), "{logs:?}");
+        assert!(!h.toasts.is_empty());
+
+        p.attack_wanted_until = h.now + 500;
+        p.attack_wanted_last = 0;
+        let logs = capture_logs_around(|| p.attack_wanted_tick(&mut h));
+        assert_eq!(p.attack_wanted_until, 0);
+        assert!(!h.calls.iter().any(|c| c.contains("task_combat(")));
+        assert!(logs.iter().any(|l| l == denial), "{logs:?}");
+
+        // dog still attacks under the same matrix
+        let (mut dog, mut dh, dped) = ready_pair();
+        let dt = Ped::new(0xA001, 0xA002);
+        dh.add_target(dt, Vector3::make(3.0, 0.0, 0.0), 100, 100);
+        dh.coords.insert(key(dped), Vector3::make(2.0, 0.0, 0.0));
+        dh.rel.insert((key(dt), key(dh.player)), 1);
+        dh.rel.insert((key(dped), key(dh.player)), 2);
+        dh.free_aim = true;
+        dh.free_aim_target = Some(dt);
+        dh.now = 1000;
+        dog.script_ms = 1000;
+        dog.cmd_attack(&mut dh, false);
+        assert_eq!(dog.st.mode, Mode::Attacking);
+        assert!(dh.calls.iter().any(|c| c.contains("task_combat(")));
+
+        // cat with can_attack=true in the capability matrix attacks normally (data-driven, no branch)
+        let mut caps = crate::features::capability::CapabilityTable::embedded();
+        caps.species.get_mut("cat").unwrap().can_attack = true;
+        crate::state::set_active_capabilities(caps);
+        let (mut cat, mut ch, cped) = ready_pair();
+        cat.settings.species = "cat".to_owned();
+        let ct = Ped::new(0xB001, 0xB002);
+        ch.add_target(ct, Vector3::make(3.0, 0.0, 0.0), 100, 100);
+        ch.coords.insert(key(cped), Vector3::make(2.0, 0.0, 0.0));
+        ch.rel.insert((key(ct), key(ch.player)), 1);
+        ch.rel.insert((key(cped), key(ch.player)), 2);
+        ch.free_aim = true;
+        ch.free_aim_target = Some(ct);
+        ch.now = 1000;
+        cat.script_ms = 1000;
+        cat.cmd_attack(&mut ch, false);
+        assert_eq!(cat.st.mode, Mode::Attacking);
+        assert!(ch.calls.iter().any(|c| c.contains("task_combat(")));
+
+        crate::state::set_active_capabilities(crate::features::capability::CapabilityTable::embedded());
+    }
+
+    #[test]
+    fn companion_trait_is_assigned_on_init_and_preserved_through_save() {
+        let dir = companion_test_dir("trait");
+        let _ = write_companion_archive(&dir);
+        let mut p = Pet::default();
+        p.st.uid = "companion-1".to_owned();
+        p.set_data_dir(Some(dir.clone()));
+        let trait_type = p.companion.as_ref().expect("runtime companion state wired").trait_type;
+        assert_eq!(p.companion.as_ref().unwrap().uid, "companion-1");
+        let text = std::fs::read_to_string(companion_archive_file(&dir)).unwrap();
+        let traits = crate::features::r#trait::load_traits(&text, "trait");
+        assert_eq!(traits.get("companion-1"), Some(&trait_type));
+
+        p.st.bond_xp = 17;
+        p.st.bond_level = 1;
+        p.save_now();
+        let after = std::fs::read_to_string(companion_archive_file(&dir)).unwrap();
+        assert_eq!(crate::features::r#trait::load_traits(&after, "trait").get("companion-1"),
+            Some(&trait_type));
+        assert!(after.contains("bond_xp=17\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tick_scene_reaction_wires_react_to_scene_without_fabricating_xp() {
+        let _guard = crate::state::tests::CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::state::set_active_capabilities(crate::features::capability::CapabilityTable::embedded());
+        let dir = companion_test_dir("scene");
+        let _ = write_companion_archive(&dir);
+        let (mut p, mut h, _) = ready_pair();
+        p.st.uid = "companion-1".to_owned();
+        p.set_data_dir(Some(dir.clone()));
+        p.st.bond_xp = 11;
+        h.now = 6000;
+        p.last_tick = 5000;
+        p.script_ms = 1000;
+        h.in_vehicle.insert(key(h.player));
+        let logs = capture_logs_around(|| p.tick(&mut h));
+        assert!(logs.iter().any(|l| l.starts_with("companion: scene event=enter_vehicle ")
+            && l.contains("ok=0 reason=anim_unverified")),
+            "expected unverified scene reaction log, got {logs:?}");
+        assert!(logs.iter().any(|l| l.starts_with("companion: feedback pet=Buddy ")));
+        assert_eq!(p.st.bond_xp, 11, "unverified scene never grants XP");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_session_wires_from_command_and_persists_verified_reward() {
+        let _guard = crate::state::tests::CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::state::set_active_capabilities(crate::features::capability::CapabilityTable::embedded());
+        let dir = companion_test_dir("play");
+        let _ = write_companion_archive(&dir);
+        let (mut p, mut h, _) = ready_pair();
+        p.st.uid = "companion-1".to_owned();
+        p.st.bond_xp = 3;
+        p.set_data_dir(Some(dir.clone()));
+        h.now = 6000;
+        p.last_tick = 5000;
+        p.script_ms = 1000;
+
+        // Verified declarative catalog (T3/T4 flags come from the signed manifest, never code).
+        let mut by_id = crate::features::r#trait::ManifestConstraints::from_embedded().by_id;
+        let Json::Obj(ref mut set) = by_id.get_mut("pets.anim.play.set").unwrap() else { panic!("set") };
+        let Json::Obj(ref mut actions) = set.get_mut("actions").unwrap() else { panic!("actions") };
+        for (_, value) in actions.iter_mut() {
+            if let Json::Obj(ref mut row) = value {
+                row.insert("t3_verified".to_owned(), Json::Bool(true));
+                row.insert("t4_verified".to_owned(), Json::Bool(true));
+            }
+        }
+        let Json::Obj(ref mut chase) = actions.get_mut("pets.anim.play.chase").unwrap() else { panic!("chase") };
+        chase.insert("duration_ms".to_owned(), Json::Num(0));
+        let constraints = crate::features::r#trait::ManifestConstraints { by_id };
+        let catalog = crate::features::assets::AssetCatalog::load_embedded();
+        let play_catalog = crate::features::play::PlayCatalog::load(&catalog, &constraints);
+        let begin_logs = capture_logs_around(|| {
+            p.begin_companion_play_with(crate::features::play::PlayKind::Chase, &play_catalog);
+        });
+        assert!(begin_logs.iter().any(|l| l.starts_with("play: begin kind=chase trait=")), "{begin_logs:?}");
+        assert!(p.companion_play.is_some());
+        let logs = capture_logs_around(|| p.tick_companion_play(&mut h, 7000));
+        assert!(logs.iter().any(|l| l.starts_with("play: anim ") && l.contains("ok=1")), "{logs:?}");
+        assert!(logs.iter().any(|l| l.starts_with("play: reward bond_xp=")), "{logs:?}");
+        assert!(p.st.bond_xp > 3, "verified reward grows bond_xp");
+        let disk = std::fs::read_to_string(companion_archive_file(&dir)).unwrap();
+        assert!(disk.contains(&format!("bond_xp={}\n", p.st.bond_xp)), "reward written to bonding.dat");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

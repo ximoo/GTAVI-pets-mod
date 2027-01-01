@@ -113,11 +113,13 @@ pub fn poly(xy: &[f32], rgba: u32) {
         // Two-pixel scanlines are visually seamless for the 1–4 px strokes and filled keycaps
         // K9 draws, while keeping per-frame draw_rect calls bounded.
         let mut y = y_min + 0.5;
+        let n = pts.len();
         while y < y_max {
             let mut xs = Vec::new();
-            for w in pts.windows(2) {
-                let (x0, y0) = w[0];
-                let (x1, y1) = w[1];
+            // Closed ring: the last vertex connects back to the first so no edge is missing.
+            for i in 0..n {
+                let (x0, y0) = pts[i];
+                let (x1, y1) = pts[(i + 1) % n];
                 if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
                     let t = (y - y0) / (y1 - y0);
                     xs.push(x0 + t * (x1 - x0));
@@ -135,6 +137,55 @@ pub fn poly(xy: &[f32], rgba: u32) {
             y += 2.0;
         }
     });
+}
+
+/// Per-field size gate for the ABI 1.10 RGBA canvas helpers (no hardcoded table size).
+pub fn has_canvas_api(api: &vise_draw_api_v1) -> bool {
+    let size = api.size as usize;
+    size >= std::mem::offset_of!(vise_draw_api_v1, destroy_canvas)
+        + std::mem::size_of_val(&api.destroy_canvas)
+}
+
+/// Upload one RGBA badge into a transient canvas and draw it in normalized coordinates.
+/// Returns `false` when the ABI helpers are missing or any call is rejected, so the caller
+/// can render the vector emblem fallback instead of leaving a blank avatar slot.
+pub fn avatar_canvas(api: &vise_draw_api_v1, rgba: &[u8], x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !has_canvas_api(api) {
+        return false;
+    }
+    let (Some(create), Some(update), Some(draw), Some(destroy)) =
+        (api.create_canvas, api.update_canvas, api.draw_canvas, api.destroy_canvas)
+    else {
+        return false;
+    };
+    let dim = ((rgba.len() / 4) as u32).isqrt();
+    if dim == 0 || (dim as usize) * (dim as usize) * 4 != rgba.len() {
+        return false;
+    }
+    // SAFETY: the draw table is borrowed from the active `register_hud` callback; the RGBA
+    // buffer is caller-owned and lives through these synchronous calls.
+    let id = unsafe { create(api.ctx, dim, dim) };
+    if id == 0 {
+        return false;
+    }
+    let uploaded = unsafe { update(api.ctx, id, rgba.as_ptr(), rgba.len(), dim * 4) } > 0;
+    let drawn = uploaded
+        && unsafe {
+            draw(
+                api.ctx,
+                id,
+                x * api.viewport_width,
+                y * api.viewport_height,
+                w * api.viewport_width,
+                h * api.viewport_height,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        } > 0;
+    unsafe { destroy(api.ctx, id) };
+    drawn
 }
 
 /// Draw normalized UTF-8 text through VISE ABI 1.8 `draw_text_px` (or ABI 1.4 `draw_text`).

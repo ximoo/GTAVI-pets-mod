@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "timing": {
+    "attach_timeout_ms": 1500,
+    "carry_timeout_ms": 6000,
+    "deliver_timeout_ms": 6000
+  },
+  "attachment": {
+    "bone": 0,
+    "offset_x100": [0, 0, 0],
+    "detach_offset_x100": [0, -100, 0]
+  },
+  "native_chain": {
+    "signature_confirmed": false,
+    "calls": [
+      "WEAPON::GET_CURRENT_PED_WEAPON",
+      "WEAPON::GET_SELECTED_PED_WEAPON",
+      "WEAPON::GET_PED_AMMO_BY_TYPE",
+      "WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX",
+      "WEAPON::GET_WEAPON_OBJECT_FROM_PED",
+      "ENTITY::ATTACH_ENTITY_TO_ENTITY",
+      "ENTITY::DETACH_ENTITY",
+      "WEAPON::SET_CURRENT_PED_WEAPON",
+      "WEAPON::SET_PED_AMMO_BY_TYPE"
+    ]
+  }
+}

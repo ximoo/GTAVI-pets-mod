@@ -3,7 +3,7 @@
 //!
 //! Every row edit mutates only `draft`; `apply` diffs against `snapshot` and produces one full
 //! `[pets]` + `[keys]` INI write, while `cancel` / `Back` discards the draft with no disk write.
-//! Reserved keys are data-driven (`KeyPolicy` loaded from `[keys]` / keymap.json by ): an
+//! Reserved keys are data-driven (`KeyPolicy` loaded from `[keys]` / keymap.json): an
 //! absolute tier plus `E` / `PadX` native-coexist exception for `bond_revive` / `wild_calm`.
 //! Standalone module: no crate imports, no `unsafe`, no hardcoded native hashes or raw VK literals.
 
@@ -138,7 +138,16 @@ pub fn render_ini_full(d: &SettingsDraft) -> String {
         out.push_str(&format!("{key}={val}\n"));
     }
     out.push_str("\n[keys]\n");
+    // `legacy_f6` must precede action bindings so a saved F6 menu_toggle survives reload.
+    if let Some(legacy) = d.keys.get("legacy_f6").copied() {
+        if legacy != 0 {
+            out.push_str("legacy_f6=1\n");
+        }
+    }
     for (action, vk) in &d.keys {
+        if action == "legacy_f6" {
+            continue;
+        }
         out.push_str(&format!("{action}={vk}\n"));
     }
     out
@@ -318,6 +327,20 @@ mod tests {
         assert!(apply.ini.contains("AttackLethal=0\n"));
         assert!(!apply.enabled);
         assert_eq!(apply.log, "settings: applied changed=3 enabled=0");
+    }
+
+    #[test]
+    fn render_ini_full_writes_legacy_f6_before_action_bindings() {
+        let mut s = snapshot();
+        s.keys.insert("legacy_f6".into(), 1);
+        s.keys.insert("menu_toggle".into(), 117);
+        let tx = SettingsTransaction::open(s);
+        let ini = render_ini_full(&tx.draft);
+        let keys = ini.split_once("[keys]\n").unwrap().1;
+        let lines: Vec<&str> = keys.lines().collect();
+        assert_eq!(lines.first(), Some(&"legacy_f6=1"));
+        assert!(lines.contains(&"menu_toggle=117"));
+        assert_eq!(lines.iter().filter(|l| l.starts_with("legacy_f6=")).count(), 1);
     }
 
     #[test]

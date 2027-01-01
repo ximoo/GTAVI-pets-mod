@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "state": {
+    "exit_timeout_frames": 12,
+    "dismount_restore_verify_frames": 1
+  },
+  "landing": {
+    "offset_cm": [0, -120, 0]
+  },
+  "native_plan": {
+    "signature_confirmed": false,
+    "mount_calls": [
+      "ENTITY::GET_IS_ANIMAL",
+      "ENTITY::_GET_IS_LARGE_ANIMAL",
+      "PED::GET_CARRIER_AS_MOUNT"
+    ],
+    "dismount_calls": [
+      "PED::_REMOVE_PED_FROM_MOUNT"
+    ],
+    "status_calls": [
+      "PED::GET_CARRIER_AS_MOUNT"
+    ],
+    "forbidden_attack_calls": [
+      "TASK::TASK_COMBAT_ANIMAL_CHARGE_PED",
+      "TASK::TASK_COMBAT_ANIMAL_WARN"
+    ],
+    "saddlebag_confirm_calls": [
+      "INVENTORY::_INVENTORY_CAN_OBJECT_HAVE_INVENTORY",
+      "INVENTORY::_INVENTORY_CAN_VEHICLE_HAVE_INVENTORY"
+    ],
+    "saddlebag_attach_calls": [
+      "ENTITY::_BLOCK_CARRIABLE_ATTACH_POINT",
+      "TASK::TASK_PLACE_CARRIED_ENTITY_ON_MOUNT",
+      "ENTITY::ATTACH_ENTITY_TO_ENTITY"
+    ],
+    "saddlebag_detach_calls": [
+      "ENTITY::DETACH_ENTITY",
+      "ENTITY::_UNSET_CARRIABLE_ATTACH_POINT"
+    ],
+    "saddlebag_status_calls": [
+      "ENTITY::GET_ENTITY_ATTACHED_TO",
+      "ENTITY::_GET_ALL_ATTACHED_ENTITIES"
+    ]
+  }
+}
