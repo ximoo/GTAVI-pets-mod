@@ -122,29 +122,13 @@ pub fn probe_partner(species: &str) -> PartnerProbe {
     // a partner ped on screen is enough to anchor the nested context panel.
     let _ = vise_native_bool(abi_natives::PLAYER::_IS_SWITCH_PARTNER_ACTIVE, &[]);
 
-    let mut coords = Vec::new();
-    coords.push(ped_a);
-    coords.push(ped_b);
-    push_bool(&mut coords, true);
-    let coord_cells = vise_native(abi_natives::ENTITY::GET_ENTITY_COORDS, &coords);
-    let world = ret_vec3([coord_cells.u64(0), coord_cells.u64(1)]);
-    let mut sx = 0u64;
-    let mut sy = 0u64;
-    let mut proj = Vec::new();
-    push_vec3(&mut proj, world);
-    // SAFETY: `sx` / `sy` stay live for the synchronous native call on the script thread.
-    push_ptr(&mut proj, (&mut sx as *mut u64).cast::<c_void>());
-    push_ptr(&mut proj, (&mut sy as *mut u64).cast::<c_void>());
-    let ok = (vise_native(abi_natives::GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD, &proj).u64(0) & 0xFF) != 0;
-    let (vw, vh) = viewport();
-    let anchor = if ok {
-        anchor_from_screen(f32::from_bits(sx as u32), f32::from_bits(sy as u32), vw, vh, fallback)
-    } else {
-        fallback
-    };
+    // World-to-screen projection parameter grid and out-pointer alignment are not yet
+    // calibrated on real hardware. Keep the deterministic fallback anchor instead of
+    // calling `GET_ENTITY_COORDS` / `GET_SCREEN_COORD_FROM_WORLD_COORD` with guessed cells.
+    let _ = (ped_a, ped_b);
     let _ = species;
     probe.partner_character = character;
-    probe.anchor = Anchor { visible: true, ..anchor };
+    probe.anchor = Anchor { visible: true, ..fallback };
     probe
 }
 

@@ -17,7 +17,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pets_abi::{
@@ -241,8 +241,46 @@ fn migrate_legacy(dir: &Path) {
     }
 }
 
+/// Register the pause-menu entry once VISE advertises the `pause_menu` capability.
+/// Some runs report it only after the first script ticks, so init retries on the tick thread.
+fn try_register_pause_entry(h: &vise_host_api_v1) -> bool {
+    if PAUSE_HANDLE.load(Ordering::Acquire) != 0 || !pets_host::has_cap(pets_host::CAP_PAUSE_MENU) {
+        return false;
+    }
+    let Some(register_pause_entry) = h.register_pause_entry else { return false };
+    let desc = vise_pause_entry_desc_v1 {
+        size: VISE_PAUSE_ENTRY_DESC_ICON_SIZE,
+        flags: VISE_PAUSE_ENTRY_FLAG_NONE,
+        label: vise_str_view_t::from_bytes(settings::title(settings::lang_zh()).as_bytes()),
+        on_select: Some(on_pause_select),
+        on_command: Some(on_pause_command),
+        user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_DEFAULT,
+        icon_index: 0,
+        icon_key: 0,
+    };
+    let mut handle = vise_handle_t::default();
+    // SAFETY: the descriptor's label/function pointers are `'static`.
+    if unsafe { register_pause_entry(h.ctx, &desc, &mut handle) } == VISE_OK {
+        PAUSE_HANDLE.store(pack_handle(handle), Ordering::Release);
+        pets_host::log_line("settings: pause entry registered on delayed capability refresh");
+        true
+    } else {
+        false
+    }
+}
+
 unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
     let dt = dt.clamp(0.0, 0.25) as f32;
+    if PAUSE_HANDLE.load(Ordering::Acquire) == 0 {
+        static RETRIES: AtomicU32 = AtomicU32::new(0);
+        if RETRIES.fetch_add(1, Ordering::AcqRel) < 600 {
+            if let Some(h) = pets_host::host() {
+                pets_host::init_host(h as *const vise_host_api_v1);
+                try_register_pause_entry(h);
+            }
+        }
+    }
     gameui_page::poll();
     let mut keys = std::mem::take(&mut *KEYS.lock().unwrap_or_else(|e| e.into_inner()));
     // Rename editor has absolute input priority: every queued key is consumed while editing,
@@ -259,6 +297,25 @@ unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
     }
     for (vk, down, mods, _) in keys {
         let repeat = (mods & pets_abi::VISE_KEY_MOD_REPEAT) != 0;
+        // Dedicated direct settings hotkey: the configured MenuToggle opens the PETs
+        // settings page even when the host reserves F6 for cursor lock or omits the pause
+        // capability. Esc still opens the native pause menu with our registered entry.
+        let menu_vk = settings::keymap().vk(pets_core::api::legacy::input::Action::MenuToggle);
+        if down != 0
+            && !repeat
+            && menu_vk == Some(vk as i32)
+            && !gameui_page::gameui_active()
+            && !settings::page_open()
+            && !rename_ui::blocks_hotkeys()
+        {
+            if gameui_page::ensure_created() && gameui_page::gameui_active() {
+                gameui_page::open();
+            } else {
+                settings::open_page();
+            }
+            pets_host::log_line("settings: opened via menu hotkey");
+            continue;
+        }
         if gameui_page::gameui_active() {
             gameui_page::on_key(vk, down, mods);
             continue;
@@ -272,6 +329,9 @@ unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
 }
 
 unsafe extern "system" fn on_key(_user: *mut c_void, vk: u32, down: i32, mods: u32) {
+    if down != 0 && (mods & pets_abi::VISE_KEY_MOD_REPEAT) == 0 {
+        pets_host::log_line(&format!("input: key vk={vk} down={down} mods={mods}"));
+    }
     let win_ch = unicode_key_char(vk);
     let ch = key_char(vk, down, win_ch);
     enqueue_key(vk, down, mods, ch);
@@ -452,26 +512,7 @@ pub unsafe extern "system" fn vise_plugin_init(
             }
         }
     }
-    if pets_host::has_cap(pets_host::CAP_PAUSE_MENU) {
-        if let Some(register_pause_entry) = h.register_pause_entry {
-            let desc = vise_pause_entry_desc_v1 {
-                size: VISE_PAUSE_ENTRY_DESC_ICON_SIZE,
-                flags: VISE_PAUSE_ENTRY_FLAG_NONE,
-                label: vise_str_view_t::from_bytes(settings::title(settings::lang_zh()).as_bytes()),
-                on_select: Some(on_pause_select),
-                on_command: Some(on_pause_command),
-                user: std::ptr::null_mut(),
-                icon_kind: VISE_PAUSE_ICON_DEFAULT,
-                icon_index: 0,
-                icon_key: 0,
-            };
-            let mut handle = vise_handle_t::default();
-            // SAFETY: the descriptor's label/function pointers are `'static`.
-            if unsafe { register_pause_entry(h.ctx, &desc, &mut handle) } == VISE_OK {
-                PAUSE_HANDLE.store(pack_handle(handle), Ordering::Release);
-            }
-        }
-    }
+    try_register_pause_entry(h);
     log_line(&format!(
         "GTA-VI-PETs ready: caps={:#x} tick={} key={} hud={} pause={}",
         pets_host::caps(),

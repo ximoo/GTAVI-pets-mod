@@ -161,7 +161,7 @@
       "lucia": "D058819F",
       "jason": "072B3FF4"
     },
-    "auto_open": true,
+    "auto_open": false,
     "native_context": {
       "probe": false,
       "context_key": "77"
