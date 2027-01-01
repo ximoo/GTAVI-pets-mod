@@ -106,6 +106,78 @@ fn enqueue_key(vk: u32, down: i32, mods: u32, ch: Option<char>) {
     }
 }
 
+/// VKs currently held down as seen by the edge dispatcher. Both the VISE `register_key`
+/// callback and the tick-time `GetAsyncKeyState` sampler feed this table, so one physical
+/// press is dispatched exactly once whichever source is alive.
+static KEY_DOWN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn key_state_is_down(vk: u32) -> bool {
+    KEY_DOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&k| k == vk as i32)
+}
+
+/// Record one physical edge and enqueue it only when it changes the held-key table.
+fn emit_edge_once(vk: u32, down: bool, mods: u32, ch: Option<char>) {
+    {
+        let mut state = KEY_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let was_down = state.iter().any(|&k| k == vk as i32);
+        if was_down == down {
+            return;
+        }
+        if down {
+            state.push(vk as i32);
+        } else {
+            state.retain(|&k| k != vk as i32);
+        }
+    }
+    enqueue_key(vk, if down { 1 } else { 0 }, mods, ch);
+}
+
+/// Whether the foreground window is a visible window of this game process.
+fn game_is_foreground() -> bool {
+    // SAFETY: plain user32/kernel32 queries; `pid` is a live stack out-pointer.
+    unsafe {
+        let fg = win::GetForegroundWindow();
+        if fg.is_null() || win::IsWindowVisible(fg) == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        win::GetWindowThreadProcessId(fg, &mut pid);
+        pid != 0 && pid == win::GetCurrentProcessId()
+    }
+}
+
+/// VISE only forwards `register_key` edges when its in-process DX12 overlay is attached to
+/// the game swapchain (the only place it subclasses the game window's WndProc). In
+/// `frame_gen_compat = safe` VISE draws through its external D3D11 overlay and never sees
+/// keyboard messages, so no edge reaches `on_key`. Sample the bound keys with
+/// `GetAsyncKeyState` on the script tick and feed the same edge table instead.
+fn poll_keyboard_edges() {
+    let focused = game_is_foreground();
+    let keymap = settings::keymap();
+    let mut polled = keymap.polled_vks();
+    polled.sort_unstable();
+    polled.dedup();
+    for vk in polled {
+        // Virtual gamepad VKs are synthesized by the pad path, not keyboard keys.
+        if vk <= 0 || companion::is_pad_vk(vk) {
+            continue;
+        }
+        // SAFETY: plain user32 key-state query.
+        let raw = unsafe { win::GetAsyncKeyState(vk) } as u16;
+        // High bit: held now. Low bit: pressed since the previous call on this thread.
+        let want_down = focused && (raw & 0x8000 != 0 || raw & 0x0001 != 0);
+        if want_down == key_state_is_down(vk as u32) {
+            continue;
+        }
+        static POLL_NOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !POLL_NOTE.swap(true, Ordering::AcqRel) {
+            log_line("input: keyboard polled on the script tick (register_key silent)");
+        }
+        let ch = if want_down { unicode_key_char(vk as u32) } else { None };
+        emit_edge_once(vk as u32, want_down, 0, ch);
+    }
+}
+
 /// Live-side effects of a committed rename over the three-file truth.
 struct LiveRenameSink {
     flushed: bool,
@@ -282,6 +354,7 @@ unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
         }
     }
     gameui_page::poll();
+    poll_keyboard_edges();
     let mut keys = std::mem::take(&mut *KEYS.lock().unwrap_or_else(|e| e.into_inner()));
     // Rename editor has absolute input priority: every queued key is consumed while editing,
     // so no K9 hotkey, settings page or interaction menu can fire during text entry.
@@ -334,7 +407,7 @@ unsafe extern "system" fn on_key(_user: *mut c_void, vk: u32, down: i32, mods: u
     }
     let win_ch = unicode_key_char(vk);
     let ch = key_char(vk, down, win_ch);
-    enqueue_key(vk, down, mods, ch);
+    emit_edge_once(vk, down != 0, mods, ch);
 }
 
 unsafe extern "system" fn on_hud(_user: *mut c_void, api: *const vise_draw_api_v1) {

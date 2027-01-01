@@ -136,6 +136,11 @@ fn gamepad_cfg() -> &'static GamepadConfig {
     })
 }
 
+/// Whether `vk` is one of the synthesized gamepad VKs (never a physical keyboard key).
+pub fn is_pad_vk(vk: i32) -> bool {
+    gamepad_cfg().is_pad_vk(vk)
+}
+
 struct GamepadRuntime {
     cfg: &'static GamepadConfig,
     bindings: PadBindings,
