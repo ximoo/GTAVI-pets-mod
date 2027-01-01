@@ -177,6 +177,9 @@ pub const K_TASK_WEAPON_OUT: i32 = 445;
 pub const K_GROUP_SPORTS: u32 = 0xDCE4BB7D;
 
 pub const K_ORPHAN_CAP: usize = 8;
+/// Wait before re-asking a look the host refused/failed to apply: never retries every tick,
+/// and never leaves one ped/look permanently stuck after a refusal (`DESIGN-COMPANION §5.5`).
+pub const K_LOOK_RETRY_MS: u64 = 3000;
 
 /// Native ids used raw through `Host::call_entity_raw` / `Host::call_entity_entity`.
 pub const NATIVE_GET_PED_IS_GRAPPLING: u64 = 0xEE449C98F1661C40;
@@ -395,6 +398,14 @@ pub struct Pet {
     // looks
     pub look_for: Ped,
     pub look_asked: u32,
+    /// Accepted look request awaiting the host's applied/refused outcome: `(ped, look)`.
+    /// The success line `look: <breed> gets <look>` is only logged once the host reports
+    /// applied; a refusal clears it and re-arms `look_asked` for a later retry.
+    pub look_pending: Option<(Ped, u32)>,
+    /// Look that was last refused/failed; only that look waits for `look_retry_at`.
+    pub look_retry_look: u32,
+    /// Earliest tick time the refused look may be asked again.
+    pub look_retry_at: u64,
     /// Last `(model, equipped, want, fresh)` logged by the look tick.
     pub look_log: (u64, u32, u32, bool),
 
@@ -663,6 +674,9 @@ impl Default for Pet {
             stowed: Ped::default(),
             look_for: Ped::default(),
             look_asked: 0,
+            look_pending: None,
+            look_retry_look: 0,
+            look_retry_at: 0,
             look_log: (0, 0, 0, false),
             hold_dict: 0,
             hold_dict_tried: false,
@@ -1250,8 +1264,7 @@ impl Pet {
             breed.id,
             breed.hash64
         );
-        self.look_for = Ped::default();
-        self.look_asked = 0;
+        self.reset_look_state();
         self.bind_active_ped(ped);
         self.restore_pet_visibility(host);
         self.spawn_pos = host.offset_from(player, Vector3::make(0.0, 2.0, 0.0));
@@ -1897,7 +1910,7 @@ impl Pet {
     }
 
     fn finish_spawn_ok(&mut self, host: &mut dyn Host, ped: Ped) {
-        self.look_for = Ped::default();
+        self.reset_look_state();
         self.home_declined = false;
         self.home_roam = false;
         if self.st.ped.valid() && !same_entity(self.st.ped, ped) {
@@ -4801,6 +4814,16 @@ impl Pet {
     // Looks
     // -----------------------------------------------------------------------
 
+    /// Forget the look state for the current ped: the next look tick re-asks the saved look
+    /// and drops any pending confirmation from the previous ped.
+    fn reset_look_state(&mut self) {
+        self.look_for = Ped::default();
+        self.look_asked = 0;
+        self.look_pending = None;
+        self.look_retry_look = 0;
+        self.look_retry_at = 0;
+    }
+
     fn tick_look(&mut self, host: &mut dyn Host) {
         host.look_tick();
         if !self.alive(host) || self.op != PetOp::Ready || host.look_busy() {
@@ -4833,7 +4856,42 @@ impl Pet {
         if fresh && host.now_ms().saturating_sub(self.ready_at) < 700 {
             return;
         }
+        // The request and the result are separate: `wear_look` accepts a request, and only the
+        // host's applied outcome (`look_wear_result == Some(true)`) means the real ped now wears
+        // the look, so `gets` is logged after `outfit: applied`, never on mere acceptance.
+        if let Some((ped, look)) = self.look_pending {
+            if same_entity(ped, self.st.ped) {
+                match host.look_wear_result(ped, look) {
+                    Some(true) => {
+                        self.look_pending = None;
+                        let idx = looks::look_index(all, look).map(|i| i as i32 + 1).unwrap_or(0);
+                        logf!("look: {} gets {:08X} ({} of {})", breed.id, look, idx, all.len());
+                    }
+                    Some(false) => {
+                        // The host already logged `outfit: refused ... reason=...` (or timeout).
+                        self.look_pending = None;
+                        if self.look_asked == look {
+                            self.look_asked = 0;
+                        }
+                        self.look_retry_look = look;
+                        self.look_retry_at = host.now_ms().saturating_add(K_LOOK_RETRY_MS);
+                        logf!(
+                            "look: {} refused {:08X} retry_after_ms={}",
+                            breed.id,
+                            look,
+                            K_LOOK_RETRY_MS
+                        );
+                    }
+                    None => return,
+                }
+            } else {
+                self.look_pending = None;
+            }
+        }
         if !fresh && want == self.look_asked {
+            return;
+        }
+        if !fresh && want == self.look_retry_look && host.now_ms() < self.look_retry_at {
             return;
         }
         // The outfit the game reports for a ped is an id of its own for every pet, so it is only
@@ -4850,12 +4908,25 @@ impl Pet {
                 fresh as i32
             );
         }
-        if host.wear_look(self.st.ped, want) {
-            let idx = looks::look_index(all, want).map(|i| i as i32 + 1).unwrap_or(0);
-            logf!("look: {} gets {:08X} ({} of {})", breed.id, want, idx, all.len());
-        }
         self.look_for = self.st.ped;
-        self.look_asked = want;
+        if host.wear_look(self.st.ped, want) {
+            // Request accepted; `gets` waits for the host's applied outcome.
+            self.look_asked = want;
+            self.look_pending = Some((self.st.ped, want));
+            self.look_retry_look = 0;
+            self.look_retry_at = 0;
+        } else {
+            // Refused before any request handle existed; host logged the exact reason.
+            self.look_asked = 0;
+            self.look_retry_look = want;
+            self.look_retry_at = host.now_ms().saturating_add(K_LOOK_RETRY_MS);
+            logf!(
+                "look: {} refused {:08X} retry_after_ms={}",
+                breed.id,
+                want,
+                K_LOOK_RETRY_MS
+            );
+        }
     }
 
     /// `pet_look_step`.
@@ -5963,6 +6034,10 @@ mod tests {
         toasts: Vec<(String, ToastKind, i32)>,
         whistles: Vec<i32>,
         wear_refuse: bool,
+        /// Host-reported outcome of an accepted `wear_look` request (applied = true).
+        wear_outcome: Option<(Ped, u32, bool)>,
+        /// Model "request accepted, later apply/load fails": `wear_look` still accepts.
+        wear_fail_later: bool,
         exists: HashSet<Key>,
         dead: HashSet<Key>,
         peds: HashSet<Key>,
@@ -6087,7 +6162,21 @@ mod tests {
         }
         fn wear_look(&mut self, ped: Ped, look: u32) -> bool {
             self.calls.push(format!("wear_look({:X},{:08X})", ped.a, look));
-            !self.wear_refuse
+            if self.wear_refuse {
+                return false;
+            }
+            // Accepted request: the applied/refused outcome arrives on a later tick.
+            self.wear_outcome = Some((ped, look, !self.wear_fail_later));
+            true
+        }
+        fn look_wear_result(&mut self, ped: Ped, look: u32) -> Option<bool> {
+            match self.wear_outcome {
+                Some((p, l, applied)) if same_entity(p, ped) && l == look => {
+                    self.wear_outcome = None;
+                    Some(applied)
+                }
+                _ => None,
+            }
         }
         fn equipped_look(&mut self, ped: Ped) -> u32 {
             self.calls.push(format!("equipped_look({:X})", ped.a));
@@ -7539,26 +7628,35 @@ mod tests {
         h.wear_refuse = true;
         p.look_for = Ped::default();
 
-        // A refused swap is not retried while the ped and the saved look stay the same.
+        // A refused swap logs the refusal and allows a retry after the cooldown (never stuck
+        // for good, never retried on every tick).
         p.tick_look(&mut h);
         assert_eq!(h.calls_like("wear_look("), 1);
         assert!(h.has_call(&format!("equipped_look({:X})", ped.a)));
         assert_eq!(p.look_for, ped);
-        assert_eq!(p.look_asked, all[0]);
+        assert_eq!(p.look_asked, 0, "a refusal re-arms the ask");
+        assert_eq!(p.look_retry_at, h.now + K_LOOK_RETRY_MS);
+        p.tick_look(&mut h);
+        assert_eq!(h.calls_like("wear_look("), 1, "not retried before the cooldown");
         h.now += 5000;
         p.tick_look(&mut h);
-        assert_eq!(h.calls_like("wear_look("), 1);
+        assert_eq!(h.calls_like("wear_look("), 2, "retried after the cooldown");
 
-        // Stepping to another look asks again, once.
+        // Stepping to another look asks again, once, and the `gets` line waits for applied.
         h.wear_refuse = false;
         p.look_step(1);
         p.tick_look(&mut h);
-        assert_eq!(h.calls_like("wear_look("), 2);
+        assert_eq!(h.calls_like("wear_look("), 3);
         assert!(h.has_call(&format!("wear_look({:X},{:08X})", ped.a, all[1])));
         assert_eq!(p.look_for, ped);
         assert_eq!(p.look_asked, all[1]);
+        assert_eq!(p.look_pending, Some((ped, all[1])), "accepted, not yet applied");
+        let logs = capture_logs_around(|| p.tick_look(&mut h));
+        assert!(logs.iter().any(|l| l.contains("gets") && l.contains(&format!("{:08X}", all[1]))));
+        assert_eq!(p.look_pending, None);
+        assert_eq!(h.calls_like("wear_look("), 3);
         p.tick_look(&mut h);
-        assert_eq!(h.calls_like("wear_look("), 2);
+        assert_eq!(h.calls_like("wear_look("), 3);
 
         // A fresh ped waits out the ready delay, then is asked for the saved look again.
         p.settings.looks = format!("{id}={:08X}", all[0]);
@@ -7566,13 +7664,51 @@ mod tests {
         p.st.ped = fresh;
         p.ready_at = h.now;
         p.tick_look(&mut h);
-        assert_eq!(h.calls_like("wear_look("), 2);
+        assert_eq!(h.calls_like("wear_look("), 3);
         h.now += 700;
         p.tick_look(&mut h);
-        assert_eq!(h.calls_like("wear_look("), 3);
+        assert_eq!(h.calls_like("wear_look("), 4);
         assert!(h.has_call(&format!("wear_look({:X},{:08X})", fresh.a, all[0])));
         assert_eq!(p.look_for, fresh);
         assert_eq!(p.look_asked, all[0]);
+        assert_eq!(p.look_pending, Some((fresh, all[0])));
+    }
+
+    #[test]
+    fn accepted_look_request_that_later_fails_never_logs_gets_and_retries() {
+        // Request accepted, but the host later reports the apply/load failed: `gets` must not
+        // appear (only the applied outcome may claim the real pet wears the look).
+        let (mut p, mut h, ped) = ready_pair();
+        let id = p.breed().id.to_string();
+        let all = looks::looks_of(&id);
+        let model = p.breed().hash64;
+        h.models.insert(key(ped), model);
+        p.settings.looks = format!("{id}={:08X}", all[0]);
+        h.wear_fail_later = true;
+
+        let logs = capture_logs_around(|| p.tick_look(&mut h));
+        assert_eq!(h.calls_like("wear_look("), 1);
+        assert_eq!(p.look_pending, Some((ped, all[0])), "request accepted");
+        assert!(!logs.iter().any(|l| l.contains("gets")), "acceptance is not success");
+        // The host reports the refusal on a later frame.
+        let logs = capture_logs_around(|| p.tick_look(&mut h));
+        assert!(!logs.iter().any(|l| l.contains("gets")), "failed apply never logs gets");
+        assert!(logs.iter().any(|l| l.contains("refused") && l.contains("retry_after_ms")));
+        assert_eq!(p.look_pending, None);
+        assert_eq!(p.look_asked, 0, "a failed apply re-arms the ask");
+        assert_eq!(p.look_retry_at, h.now + K_LOOK_RETRY_MS);
+
+        // Retry after the cooldown succeeds and only then logs `gets`.
+        h.wear_fail_later = false;
+        h.now += K_LOOK_RETRY_MS;
+        let logs = capture_logs_around(|| p.tick_look(&mut h));
+        assert_eq!(h.calls_like("wear_look("), 2);
+        assert!(!logs.iter().any(|l| l.contains("gets")));
+        let logs = capture_logs_around(|| p.tick_look(&mut h));
+        assert!(logs.iter().any(|l| l.contains("gets") && l.contains(&format!("{:08X}", all[0]))));
+        assert_eq!(p.look_asked, all[0]);
+        p.tick_look(&mut h);
+        assert_eq!(h.calls_like("wear_look("), 2);
     }
 
     /// D2: Num0 is release, so stow/recall is exercised through an internal roster swap.

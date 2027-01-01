@@ -99,7 +99,8 @@ fn ini() -> PathBuf {
     INI.get().cloned().unwrap_or_else(|| PathBuf::from("GTA-VI-PETs.ini"))
 }
 
-/// Path of the active `GTA-VI-PETs.ini` (used by the L2 key-capture adapter).
+/// Path of the active `GTA-VI-PETs.ini` (read by the settings-page tests).
+#[allow(dead_code)]
 pub fn ini_path() -> PathBuf {
     ini()
 }
@@ -814,7 +815,10 @@ pub fn on_key(vk: u32, down: i32, mods: u32) -> bool {
     let row_count = ui().settings.row_count;
     // The same MenuToggle key that opens this page closes it again (toggle), matching the
     // L1 interaction menu. Esc / B also close and hand control back to the pause entry.
-    if code == keymap().vk(pets_core::api::legacy::input::Action::MenuToggle).unwrap_or_default() {
+    let km = keymap();
+    if code == km.vk(pets_core::api::legacy::input::Action::MenuToggle).unwrap_or_default()
+        || km.pad(pets_core::api::legacy::input::Action::MenuToggle) == Some(code)
+    {
         close_page_ui();
         pets_core::api::legacy::input::log_consumed(ConsumeLayer::SettingsPage, code);
         return true;
@@ -996,6 +1000,24 @@ mod tests {
             Err(RebindError::Reserved)
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_on_key_consumes_pad_dpad_confirm_back_and_pad_menu_toggle() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        open_page();
+        CURSOR.store(0, Ordering::Relaxed);
+        assert!(on_key(VK_PAD_DDOWN as u32, 1, 0), "D-Pad down navigates rows");
+        assert_eq!(CURSOR.load(Ordering::Relaxed), 1);
+        assert!(on_key(VK_PAD_DUP as u32, 1, 0), "D-Pad up navigates rows");
+        assert_eq!(CURSOR.load(Ordering::Relaxed), 0);
+        assert!(on_key(VK_PAD_A as u32, 1, 0), "Pad A confirms/adjusts the row");
+        let lb = keymap()
+            .pad(pets_core::api::legacy::input::Action::MenuToggle)
+            .expect("MenuToggle has a default pad");
+        assert!(on_key(lb as u32, 1, 0), "pad MenuToggle toggles the page closed");
+        assert!(!page_open());
+        close_page();
     }
 
     #[test]

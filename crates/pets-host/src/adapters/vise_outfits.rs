@@ -20,6 +20,7 @@ use pets_core::api::legacy::outfit::{self, OutfitChoice, OutfitPhase, OutfitTran
 use pets_core::api::legacy::ports_assets::{as_model_outfit, PetOutfitProvider};
 use pets_core::api::legacy::persist;
 use pets_core::api::legacy::pet::{self, Entity};
+use pets_core::api::legacy::platform::K_LOOK_WAIT_FRAMES;
 use pets_core::model::{AssetId, OutfitEntry};
 use pets_core::ports::{AssetProvider, OutfitCatalogPort};
 use pets_native::NativeResult;
@@ -105,6 +106,7 @@ pub struct OutfitHost {
     dir: PathBuf,
     invoke: NativeInvoke,
     frame: u64,
+    max_frames: u64,
     pending_release: Option<(String, (u64, u64), u64)>,
 }
 
@@ -115,8 +117,21 @@ impl OutfitHost {
             dir,
             invoke,
             frame: 0,
+            max_frames: K_LOOK_WAIT_FRAMES as u64,
             pending_release: None,
         }
+    }
+
+    /// Live host with the production VISE invoker and an explicit plugin directory.
+    pub fn for_dir(dir: PathBuf) -> Self {
+        Self::new(dir, production_invoke)
+    }
+
+    /// Test/constructor hook for a bounded wait; production uses `K_LOOK_WAIT_FRAMES`.
+    pub fn with_limit(dir: PathBuf, invoke: NativeInvoke, max_frames: u64) -> Self {
+        let mut host = Self::new(dir, invoke);
+        host.max_frames = max_frames;
+        host
     }
 
     pub fn production() -> Self {
@@ -125,6 +140,12 @@ impl OutfitHost {
     }
 
     pub fn frame(&self) -> u64 { self.frame }
+
+    /// True while a request is pending, a refusal still owes its release, or a save awaits
+    /// its later-frame release.
+    pub fn busy(&self) -> bool {
+        !self.tx.is_idle() || self.pending_release.is_some()
+    }
 
     /// Boot-time `outfit: catalog loaded native=<n> injected=<0>` line.
     pub fn catalog_log(&self, catalog: &dyn AssetProvider) -> String {
@@ -168,11 +189,21 @@ impl OutfitHost {
         self.frame = self.frame.saturating_add(1);
         let mut logs = Vec::new();
         self.flush_release(&mut logs);
+        if self.tx.phase == OutfitPhase::Refused && self.pending_release.is_none() {
+            self.tx.finish();
+        }
         if self.tx.phase != OutfitPhase::Requested {
             return logs;
         }
         self.tx.tick();
         let Some(request) = self.tx.request else { return logs };
+        if self.tx.frames > self.max_frames {
+            if let Some(line) = self.tx.refuse("load_timeout") {
+                logs.push(emit(line));
+            }
+            self.schedule_release(request);
+            return logs;
+        }
         let invoke = self.invoke;
         let Some(loaded) = invoke(_HAS_OUTFIT_REQUEST_LOADED, &[request.0, request.1]) else {
             if let Some(line) = self.tx.refuse("native_failed") {
@@ -234,15 +265,29 @@ impl OutfitHost {
     }
 
     /// Back / rollback / shutdown: drop the pending request without touching the real pet.
+    /// A refusal that already cleared `tx.request` (`load_timeout` / `native_failed` /
+    /// `apply_failed`) keeps its handle in `pending_release`; rollback must still release it
+    /// exactly once instead of silently dropping it.
     pub fn rollback(&mut self) -> Vec<String> {
         let mut logs = Vec::new();
         let id = self.tx.choice.as_ref().map(|c| c.id.clone()).unwrap_or_default();
         if let Some(handle) = self.tx.cancel() {
             let _ = (self.invoke)(_RELEASE_OUTFIT_REQUEST, &[handle.0, handle.1]);
             logs.push(emit(outfit::released_log(&id)));
+        } else if let Some((pending_id, handle, _)) = self.pending_release.take() {
+            let _ = (self.invoke)(_RELEASE_OUTFIT_REQUEST, &[handle.0, handle.1]);
+            logs.push(emit(outfit::released_log(&pending_id)));
+            self.tx.finish();
         }
         self.pending_release = None;
         logs
+    }
+
+    /// Local-only shutdown: drop any live request or scheduled release handle without
+    /// invoking `_RELEASE_OUTFIT_REQUEST` (natives are only valid on the script tick thread).
+    pub fn discard_local(&mut self) {
+        let _ = self.tx.cancel();
+        self.pending_release = None;
     }
 
     fn schedule_release(&mut self, request: (u64, u64)) {
@@ -275,11 +320,43 @@ impl OutfitHost {
         if self.dir.as_os_str().is_empty() {
             return Err(outfit::OutfitCommitError::PersistFailed.reason());
         }
-        let cfg = pets_core::api::load_config(&self.dir);
-        let mut settings = persist::settings_load(&self.dir);
-        let mut file = bonding::bonding_load(&self.dir, &settings, cfg.max_bonded.max(1) as usize);
-        outfit::apply_outfit(&self.dir, &mut file, &mut settings, &mut LiveOutfitSink, uid, choice)
-            .map_err(|err| err.reason())
+        // Live process: flush the active companion into the in-memory roster and commit from
+        // that live snapshot (never overwrite newer live state with a stale disk read).
+        // When no live roster entry exists (offline host), fall back to the archive files.
+        let live = pet::pet_with(|p| {
+            p.flush_active_to_roster();
+            if p.roster.find(uid).is_some() {
+                Some((p.bond_cfg, p.roster.clone(), p.settings.clone()))
+            } else {
+                None
+            }
+        });
+        let (mut file, mut settings, live_commit) = match live {
+            Some((tuning, roster, settings)) => (
+                bonding::BondingFile { tuning, roster },
+                settings,
+                true,
+            ),
+            None => {
+                let cfg = pets_core::api::load_config(&self.dir);
+                let settings = persist::settings_load(&self.dir);
+                let file = bonding::bonding_load(&self.dir, &settings, cfg.max_bonded.max(1) as usize);
+                (file, settings, false)
+            }
+        };
+        let commit = outfit::apply_outfit(
+            &self.dir, &mut file, &mut settings, &mut LiveOutfitSink, uid, choice,
+        ).map_err(|err| err.reason())?;
+        if live_commit {
+            pet::pet_with(|p| {
+                p.settings = settings;
+                if let Some(entry) = p.roster.find_mut(uid) {
+                    entry.outfit_id = choice.id.clone();
+                }
+                p.dirty = true;
+            });
+        }
+        Ok(commit)
     }
 }
 
@@ -556,6 +633,69 @@ mod tests {
     }
 
     #[test]
+    fn rollback_after_apply_failure_releases_scheduled_handle_exactly_once() {
+        // Same frame: apply fails on frame 1 and schedules the release; rollback before the
+        // next tick still releases that handle once (never zero, never twice).
+        reset();
+        MODE.with(|m| *m.borrow_mut() = 2);
+        let dir = seeded_dir("rollback-same");
+        let mut host = OutfitHost::new(dir.clone(), recorder);
+        let caps = CapabilityTable::embedded();
+        let picked = choice();
+        let _ = host.confirm(&caps, "dog", "uid-1", &picked);
+        let first = host.tick(ped());
+        assert!(first.iter().any(|l| l.contains("reason=apply_failed")));
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 0);
+        let logs = host.rollback();
+        assert_eq!(logs, vec!["outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        assert!(!host.busy());
+        assert!(host.tick(ped()).is_empty());
+        assert!(host.rollback().is_empty());
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Next frame: the scheduled release flushes on tick 2, then rollback is a no-op.
+        reset();
+        MODE.with(|m| *m.borrow_mut() = 2);
+        let dir = seeded_dir("rollback-next");
+        let mut host = OutfitHost::new(dir.clone(), recorder);
+        let _ = host.confirm(&caps, "dog", "uid-1", &picked);
+        let first = host.tick(ped());
+        assert!(first.iter().any(|l| l.contains("reason=apply_failed")));
+        let second = host.tick(ped());
+        assert_eq!(second, vec!["outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        assert!(host.rollback().is_empty());
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1, "no duplicate release");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_after_timeout_refusal_releases_scheduled_handle_exactly_once() {
+        reset();
+        FALSE_FRAMES.with(|f| *f.borrow_mut() = 1_000);
+        let dir = seeded_dir("rollback-timeout");
+        let mut host = OutfitHost::with_limit(dir.clone(), recorder, 2);
+        let caps = CapabilityTable::embedded();
+        let picked = choice();
+        let _ = host.confirm(&caps, "dog", "uid-1", &picked);
+        assert!(host.tick(ped()).is_empty());
+        assert!(host.tick(ped()).is_empty());
+        let timed_out = host.tick(ped());
+        assert!(timed_out.iter().any(|l| l.contains("reason=load_timeout")));
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 0);
+        let logs = host.rollback();
+        assert_eq!(logs, vec!["outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        assert!(!host.busy());
+        let _ = host.rollback();
+        assert!(host.tick(ped()).is_empty());
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1, "refusal path releases exactly once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn native_status_failure_refuses_without_save_or_release() {
         reset();
         FAIL_AT.with(|f| *f.borrow_mut() = Some(_REQUEST_MODEL_OUTFIT));
@@ -606,6 +746,106 @@ mod tests {
             vec!["outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
         assert_eq!(hashes(), vec![_REQUEST_MODEL_OUTFIT, _RELEASE_OUTFIT_REQUEST]);
         assert!(host.tx.is_idle());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_and_shutdown_release_a_live_request_exactly_once() {
+        // F4: the disable / shutdown path releases the in-flight request through
+        // `_RELEASE_OUTFIT_REQUEST` once and marks the look result as failed (retry allowed).
+        reset();
+        let dir = seeded_dir("disable");
+        let mut outfit = OutfitHost::new(dir.clone(), recorder);
+        let caps = CapabilityTable::embedded();
+        let picked = choice();
+        let _ = outfit.confirm(&caps, "dog", "uid-1", &picked);
+        assert!(outfit.busy(), "request accepted and still live");
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 0);
+
+        let mut ped_slot = Some(ped());
+        let mut result: Option<(Entity, u32, bool)> = None;
+        let logs = crate::pet_host::release_outfit_on_disable(&mut outfit, &mut ped_slot, &mut result);
+        assert_eq!(logs,
+            vec!["outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
+        assert_eq!(hashes(), vec![_REQUEST_MODEL_OUTFIT, _RELEASE_OUTFIT_REQUEST]);
+        assert!(!outfit.busy());
+        assert!(ped_slot.is_none());
+        assert_eq!(result, Some((ped(), picked.look, false)));
+
+        // Calling it again (disable then shutdown) must not release a second time.
+        let again = crate::pet_host::release_outfit_on_disable(&mut outfit, &mut ped_slot, &mut result);
+        assert!(again.is_empty());
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_timeout_refuses_logs_and_releases_on_a_later_frame_without_save() {
+        reset();
+        FALSE_FRAMES.with(|f| *f.borrow_mut() = 1_000);
+        let dir = seeded_dir("timeout");
+        let mut host = OutfitHost::with_limit(dir.clone(), recorder, 2);
+        let caps = CapabilityTable::embedded();
+        let picked = choice();
+        let _ = host.confirm(&caps, "dog", "uid-1", &picked);
+        assert!(host.busy());
+        assert!(host.tick(ped()).is_empty());
+        assert!(host.tick(ped()).is_empty());
+        let timed_out = host.tick(ped());
+        assert_eq!(timed_out, vec![
+            "outfit: refused id=pets.outfit.crm_dog_boxer_f_00.4C051B3F reason=load_timeout".to_string()]);
+        assert_eq!(hashes(), vec![
+            _REQUEST_MODEL_OUTFIT,
+            _HAS_OUTFIT_REQUEST_LOADED, _HAS_OUTFIT_REQUEST_LOADED,
+        ]);
+        assert!(host.busy());
+        assert_eq!(host.tick(ped()), vec![
+            "outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
+        assert!(!host.busy());
+        assert_eq!(calls(_APPLY_INVENTORY_ITEM_TO_PED), 0);
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        let reloaded = bonding::bonding_load(&dir, &persist::Settings::default(), 3);
+        assert_eq!(reloaded.roster.find("uid-1").unwrap().outfit_id, "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_poll_native_failure_refuses_logs_and_releases_without_save() {
+        reset();
+        FAIL_AT.with(|f| *f.borrow_mut() = Some(_HAS_OUTFIT_REQUEST_LOADED));
+        let dir = seeded_dir("loadfail");
+        let mut host = OutfitHost::new(dir.clone(), recorder);
+        let caps = CapabilityTable::embedded();
+        let picked = choice();
+        let _ = host.confirm(&caps, "dog", "uid-1", &picked);
+        let first = host.tick(ped());
+        assert_eq!(first, vec![
+            "outfit: refused id=pets.outfit.crm_dog_boxer_f_00.4C051B3F reason=native_failed".to_string()]);
+        assert_eq!(calls(_APPLY_INVENTORY_ITEM_TO_PED), 0);
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 0);
+        let second = host.tick(ped());
+        assert_eq!(second, vec![
+            "outfit: released id=pets.outfit.crm_dog_boxer_f_00.4C051B3F".to_string()]);
+        assert_eq!(calls(_RELEASE_OUTFIT_REQUEST), 1);
+        assert!(!host.busy());
+        let reloaded = bonding::bonding_load(&dir, &persist::Settings::default(), 3);
+        assert_eq!(reloaded.roster.find("uid-1").unwrap().outfit_id, "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_request_returns_to_idle_on_next_tick_without_apply_or_release() {
+        reset();
+        MODE.with(|m| *m.borrow_mut() = 1);
+        let dir = seeded_dir("idle");
+        let mut host = OutfitHost::new(dir.clone(), recorder);
+        let caps = CapabilityTable::embedded();
+        let picked = choice();
+        let _ = host.confirm(&caps, "dog", "uid-1", &picked);
+        assert!(host.busy());
+        assert!(host.tick(ped()).is_empty());
+        assert!(!host.busy());
+        assert_eq!(hashes(), vec![_REQUEST_MODEL_OUTFIT]);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -7,7 +7,6 @@
 use std::ffi::c_void;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
 use pets_core::api::legacy::config::{self, Config};
@@ -17,6 +16,7 @@ use pets_core::api::legacy::input::{self, Input};
 use pets_core::api::legacy::menu::{self, MenuState};
 use pets_core::api::legacy::natives::{self, NativeRet};
 use pets_core::api::legacy::persist::{self, Settings};
+use pets_core::api::legacy::outfit::{self, OutfitPhase};
 use pets_core::api::legacy::pet::{self, Entity, Ped, PromptSpec, SpawnKind, SpawnTick, Vector3, Vehicle};
 use pets_core::api::legacy::pet_blip::{self, PetBlip};
 use pets_core::api::legacy::platform::{self, Hwnd, Overlay, SpawnShim};
@@ -233,6 +233,14 @@ pub struct K9Host {
     pub(crate) enabled: bool,
     pub(crate) last_save: u64,
     pub(crate) vel: VelTrack,
+    /// Live §5.5 outfit transaction host (`_REQUEST_MODEL_OUTFIT` chain), driven across frames.
+    pub(crate) outfit: crate::adapters::vise_outfits::OutfitHost,
+    /// Ped the in-flight outfit transaction applies to.
+    pub(crate) outfit_ped: Option<Ped>,
+    /// Outcome of the last live look request for the look tick: `(ped, look, applied)`.
+    pub(crate) look_result: Option<(Ped, u32, bool)>,
+    /// Set on disable: the next script tick releases a live request (natives stay on the tick).
+    pub(crate) outfit_rollback_pending: bool,
 }
 
 impl K9Host {
@@ -270,6 +278,10 @@ impl K9Host {
             enabled: false,
             last_save: 0,
             vel: VelTrack::default(),
+            outfit: crate::adapters::vise_outfits::OutfitHost::for_dir(plugins_dir.to_path_buf()),
+            outfit_ped: None,
+            look_result: None,
+            outfit_rollback_pending: false,
         };
         platform::overlay_start(&mut host.overlay);
         pet::pet_init(&mut host, pet::PetState::default(), s);
@@ -464,10 +476,23 @@ impl K9Host {
         self.prompt = None;
         self.input.discard();
         self.keys.discard();
+        // A live outfit request must still get its `_RELEASE_OUTFIT_REQUEST`; the tick performs
+        // the release so the native call stays in script-tick context.
+        self.outfit_rollback_pending = true;
         self.clear_pet_blip();
     }
 
     pub fn tick(&mut self, ui_open: bool, _zh: bool, _dt: f32) {
+        // Disable path: release a still-live outfit request once from the script tick context
+        // (natives are only valid here), even while `enabled` is already false.
+        if self.outfit_rollback_pending {
+            self.outfit_rollback_pending = false;
+            let _ = release_outfit_on_disable(
+                &mut self.outfit,
+                &mut self.outfit_ped,
+                &mut self.look_result,
+            );
+        }
         if !self.enabled {
             // §2.4: `enabled = 0` only stops spawn / interaction / ztick; it must never summon,
             // dismiss/release or overwrite any roster, individual field or key binding.
@@ -475,6 +500,9 @@ impl K9Host {
             pet::pet_tick_kill_switch(self);
             return;
         }
+        // Advance the §5.5 outfit request outside the pet lock (apply commits from/to the live
+        // roster and saves atomically); never nested inside `pet::pet_tick`.
+        self.look_outfit_advance();
         if ui_open {
             self.poll_main_input();
             self.input.discard();
@@ -806,7 +834,8 @@ impl K9Host {
 
     /// Native-free cleanup for `vise_plugin_shutdown`. VISE `invoke_native` is only valid on the
     /// script tick thread (natives-abi-1.1.md §5.1/5.5), so this path resets `pet_blip` locally
-    /// without `REMOVE_BLIP` and skips `menu::menu_toggle` (which polls input/overlay).
+    /// without `REMOVE_BLIP`, drops any live outfit request handle locally without
+    /// `_RELEASE_OUTFIT_REQUEST`, and skips `menu::menu_toggle` (which polls input/overlay).
     pub fn shutdown_local(&mut self) {
         self.shutdown_impl(false);
     }
@@ -826,6 +855,27 @@ impl K9Host {
         self.sync_to_pet();
         pet::pet_save_now();
         self.sync_from_pet();
+        // Shutdown path: disable requests are released by the script tick (natives are only
+        // valid there). `shutdown_local` runs off that thread, so it must never invoke a
+        // native: it drops the request handle locally instead.
+        if native_cleanup {
+            let _ = release_outfit_on_disable(
+                &mut self.outfit,
+                &mut self.outfit_ped,
+                &mut self.look_result,
+            );
+        } else {
+            let ped = self.outfit_ped.take();
+            let look = self.outfit.tx.choice.as_ref().map(|c| c.look);
+            let phase = self.outfit.tx.phase;
+            self.outfit.discard_local();
+            if let (Some(ped), Some(look)) = (ped, look) {
+                if phase != OutfitPhase::Idle {
+                    self.look_result = Some((ped, look, false));
+                }
+            }
+        }
+        self.outfit_rollback_pending = false;
         if native_cleanup && self.menu.open {
             let mut m = mem::take(&mut self.menu);
             menu::menu_toggle(&mut m, self);
@@ -857,7 +907,126 @@ pub(crate) fn spawn_match(handle: u32, handle_match: bool, found_valid: bool, mo
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::spawn_match;
+    use crate::adapters::vise_outfits::OutfitHost;
+    use pets_abi::natives::INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED;
+    use pets_abi::natives::MISC::{_HAS_OUTFIT_REQUEST_LOADED, _RELEASE_OUTFIT_REQUEST};
+    use pets_abi::natives::VISE::_REQUEST_MODEL_OUTFIT;
+    use pets_core::api::legacy::assets::{
+        embedded_whitelist, AssetCatalog, AssetsLimits, LoadInput, EMBEDDED_ROOT_MANIFEST,
+    };
+    use pets_core::api::legacy::capability::CapabilityTable;
+    use pets_core::api::legacy::outfit::OutfitChoice;
+    use pets_native::NativeResult;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static OUTFIT_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        static OUTFIT_APPLY_OK: Cell<bool> = const { Cell::new(true) };
+    }
+
+    fn outfit_recorder(id: u64, _args: &[u64]) -> Option<NativeResult> {
+        OUTFIT_CALLS.with(|c| c.borrow_mut().push(id));
+        if id == _REQUEST_MODEL_OUTFIT {
+            return Some(NativeResult::from_vise_returns(&[0x1122, 0x3344, 0, 0]));
+        }
+        if id == _HAS_OUTFIT_REQUEST_LOADED {
+            return Some(NativeResult::from_vise_returns(&[1, 0, 0, 0]));
+        }
+        if id == _APPLY_INVENTORY_ITEM_TO_PED {
+            let ok = u64::from(OUTFIT_APPLY_OK.with(|v| v.get()));
+            return Some(NativeResult::from_vise_returns(&[ok, 0, 0, 0]));
+        }
+        Some(NativeResult::default())
+    }
+
+    fn release_calls() -> usize {
+        OUTFIT_CALLS.with(|c| c.borrow().iter().filter(|&&id| id == _RELEASE_OUTFIT_REQUEST).count())
+    }
+
+    fn outfit_choice() -> OutfitChoice {
+        let catalog = AssetCatalog::load(&LoadInput {
+            root_manifest: EMBEDDED_ROOT_MANIFEST,
+            mod_version: "0.1.0",
+            capabilities: CapabilityTable::embedded(),
+            limits: AssetsLimits::embedded(),
+            whitelist: embedded_whitelist(),
+            pack_reader: &|_| None,
+        });
+        outfit::resolve_choice(&catalog, "pets.outfit.crm_dog_boxer_f_00.4C051B3F").unwrap()
+    }
+
+    /// Minimal host for the native-free `shutdown_local` path: no `pet_init`/native bootstrap
+    /// is run, only the fields `shutdown_impl(false)` touches are populated.
+    fn test_host(outfit: OutfitHost, outfit_ped: Option<Ped>) -> K9Host {
+        K9Host {
+            plugins_dir: PathBuf::new(),
+            settings: Settings::default(),
+            menu_pet: menu::PetState::default(),
+            config: Config::default(),
+            overlay: Overlay::default(),
+            spawn: SpawnShim::new(),
+            input: Input::new(),
+            keys: Input::new(),
+            menu: MenuState::new(),
+            hud_vis: HudVis::new(),
+            whistle: WhistleState::new(),
+            whistle_thread: None,
+            prompt: None,
+            pet_blip: PetBlip::default(),
+            pet_blip_ops: LivePetBlipOps::default(),
+            spawn_ticket: None,
+            weapon_hash: 0,
+            nat_id: 0,
+            nat_buf: Vec::new(),
+            pad: 0,
+            pulse: Vec::new(),
+            boot_pending: false,
+            enabled: true,
+            last_save: 0,
+            vel: VelTrack::default(),
+            outfit,
+            outfit_ped,
+            look_result: None,
+            outfit_rollback_pending: false,
+        }
+    }
+
+    #[test]
+    fn shutdown_local_drops_live_outfit_handle_without_native_release() {
+        OUTFIT_CALLS.with(|c| c.borrow_mut().clear());
+        let mut outfit = OutfitHost::new(PathBuf::new(), outfit_recorder);
+        let caps = CapabilityTable::embedded();
+        let picked = outfit_choice();
+        let _ = outfit.confirm(&caps, "dog", "uid-1", &picked);
+        assert!(outfit.busy(), "request accepted and still live");
+        let mut host = test_host(outfit, Some(Ped::new(0x1000, 7)));
+        host.shutdown_local();
+        assert_eq!(release_calls(), 0, "shutdown_local must never invoke natives");
+        assert!(!host.outfit.busy(), "live request handle is dropped locally");
+        assert!(host.outfit_ped.is_none());
+        assert!(!host.outfit_rollback_pending);
+    }
+
+    #[test]
+    fn shutdown_local_drops_scheduled_release_handle_without_native_call() {
+        OUTFIT_CALLS.with(|c| c.borrow_mut().clear());
+        OUTFIT_APPLY_OK.with(|v| v.set(false));
+        let mut outfit = OutfitHost::new(PathBuf::new(), outfit_recorder);
+        let caps = CapabilityTable::embedded();
+        let picked = outfit_choice();
+        let _ = outfit.confirm(&caps, "dog", "uid-1", &picked);
+        let logs = outfit.tick(Ped::new(0x1000, 7));
+        assert!(logs.iter().any(|l| l.contains("reason=apply_failed")));
+        assert!(outfit.busy(), "refusal scheduled a later-frame release");
+        assert_eq!(release_calls(), 0);
+        let mut host = test_host(outfit, Some(Ped::new(0x1000, 7)));
+        host.shutdown_local();
+        OUTFIT_APPLY_OK.with(|v| v.set(true));
+        assert_eq!(release_calls(), 0, "scheduled handle is discarded without native call");
+        assert!(!host.outfit.busy());
+    }
 
     #[test]
     fn spawn_match_accepts_model_match_when_poll_handle_is_zero() {
@@ -876,489 +1045,114 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Pet looks (`platform::LookHost`): upstream `spawn.cpp` `wear_look`/`look_tick` — the outfit
-// request runs as a script task (`REQUEST_OUTFIT_FROM_PED` + the `kOutfitTask` token), is
-// pinned with the engine's strong-handle helper, polled through the TLS block's handle table,
-// then put on with `APPLY_INVENTORY_ITEM_TO_PED` and released.
+// Pet looks (§5.5 native outfit transaction): `VISE::_REQUEST_MODEL_OUTFIT` ->
+// `MISC::_HAS_OUTFIT_REQUEST_LOADED` -> `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` ->
+// `MISC::_RELEASE_OUTFIT_REQUEST`, hosted by `OutfitHost` across frames. The old script
+// task `REQUEST_OUTFIT_FROM_PED` + TLS pin/unpin route is no longer on the live path.
 // ---------------------------------------------------------------------------
 
-/// PE identity of the build the hardcoded pin/unpin RVAs belong to (`game_scarlett_master.exe`
-/// 1.0.2.1: TimeDateStamp `0x6AF783D4`, SizeOfImage `0x0B06D000`).
-const LOOK_PE_TIMESTAMP: u32 = 0x6AF7_83D4;
-const LOOK_PE_IMAGE_SIZE: u32 = 0x0B06_D000;
-/// Engine `pin_task(holder, object)` / `unpin_task(holder, null)` RVAs in that image
-/// (`vice-living/kerosene/src/spawn.cpp`, `archive-morph/morph.cpp`).
-const LOOK_RVA_PIN: u64 = 0x0381_A110;
-const LOOK_RVA_UNPIN: u64 = 0x0205_D410;
-/// The fixed prologues those helpers start with (the `companion-pets-k9` `patterns.cpp` bytes
-/// without their wildcard tail): checked at the RVAs before trusting them.
-const LOOK_PIN_PREFIX: &str = "41 57 41 56 41 54 56 57 53 48 83 EC 38 48 89 D7 8B 05";
-const LOOK_UNPIN_PREFIX: &str = "41 57 41 56 41 54 56 57 53 48 83 EC 28 83 39 00 48 89 CE";
-/// The full patterns, scanned in the executable sections for any other build.
-const LOOK_PIN_PATTERN: &str =
-    "41 57 41 56 41 54 56 57 53 48 83 EC 38 48 89 D7 8B 05 ? ? ? ?";
-const LOOK_UNPIN_PATTERN: &str =
-    "41 57 41 56 41 54 56 57 53 48 83 EC 28 83 39 00 48 89 CE";
-/// Largest section read for the pattern scan.
-const LOOK_SCAN_MAX: usize = 64 * 1024 * 1024;
-
-struct LookSection {
-    addr: u64,
-    size: u32,
-}
-
-struct LookPe {
-    timestamp: u32,
-    image_size: u32,
-    machine: u16,
-    magic: u16,
-    exec_sections: Vec<LookSection>,
-}
-
-fn read_look_pe(base: u64) -> Result<LookPe, String> {
-    let dos = pets_native::read_raw_bytes(base, 0x40)
-        .ok_or_else(|| "DOS header unreadable".to_string())?;
-    if &dos[0..2] != b"MZ" {
-        return Err("no MZ signature".to_string());
-    }
-    let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
-    if !(0x40..=0x1000_0000).contains(&e_lfanew) {
-        return Err(format!("e_lfanew 0x{e_lfanew:X}"));
-    }
-    let coff = pets_native::read_raw_bytes(base + e_lfanew, 24)
-        .ok_or_else(|| "PE header unreadable".to_string())?;
-    if &coff[0..4] != b"PE\0\0" {
-        return Err("no PE signature".to_string());
-    }
-    let machine = u16::from_le_bytes([coff[4], coff[5]]);
-    let num_sections = u16::from_le_bytes([coff[6], coff[7]]) as u64;
-    let timestamp = u32::from_le_bytes([coff[8], coff[9], coff[10], coff[11]]);
-    let size_opt = u16::from_le_bytes([coff[20], coff[21]]) as u64;
-    if size_opt < 0x40 {
-        return Err(format!("optional header size 0x{size_opt:X}"));
-    }
-    let opt = pets_native::read_raw_bytes(base + e_lfanew + 24, 0x40)
-        .ok_or_else(|| "optional header unreadable".to_string())?;
-    let magic = u16::from_le_bytes([opt[0], opt[1]]);
-    let image_size = u32::from_le_bytes([opt[0x38], opt[0x39], opt[0x3A], opt[0x3B]]);
-    let mut exec_sections = Vec::new();
-    if magic == 0x020B && image_size >= 0x1000 {
-        let count = num_sections.min(96);
-        let sec_at = base + e_lfanew + 24 + size_opt;
-        let raw = pets_native::read_raw_bytes(sec_at, (count * 40) as usize).unwrap_or_default();
-        for i in 0..(raw.len() as u64 / 40) {
-            let s = &raw[(i * 40) as usize..(i * 40 + 40) as usize];
-            let vsize = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
-            let va = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
-            let chars = u32::from_le_bytes([s[36], s[37], s[38], s[39]]);
-            if chars & 0x2000_0000 == 0 || vsize == 0 {
-                continue;
-            }
-            if va.checked_add(vsize).map_or(true, |end| end > image_size) {
-                continue;
-            }
-            exec_sections.push(LookSection { addr: base + va as u64, size: vsize });
+impl K9Host {
+    fn look_species(&self) -> String {
+        let s = self.settings.species.trim();
+        if !s.is_empty() {
+            return s.to_string();
         }
-    }
-    Ok(LookPe { timestamp, image_size, machine, magic, exec_sections })
-}
-
-struct LookRoute {
-    base: u64,
-    image_size: u64,
-    pin: u64,
-    unpin: u64,
-    exec_sections: Vec<LookSection>,
-}
-
-impl LookRoute {
-    fn in_image(&self, addr: u64) -> bool {
-        addr >= self.base && addr - self.base < self.image_size
+        pets_core::api::legacy::breeds::species_key(self.settings.species_enum()).to_string()
     }
 
-    fn is_exec(&self, addr: u64) -> bool {
-        self.exec_sections
-            .iter()
-            .any(|s| addr >= s.addr && addr - s.addr < s.size as u64)
-    }
-}
-
-fn look_game_base() -> u64 {
-    crate::game_base()
-}
-
-fn look_pattern_at(pattern: &str, addr: u64) -> bool {
-    let Ok(pat) = pets_native::Pattern::parse(pattern) else {
-        return false;
-    };
-    match pets_native::read_raw_bytes(addr, pat.len()) {
-        Some(bytes) => pat.matches_at(&bytes, 0),
-        None => false,
-    }
-}
-
-fn scan_look_engine_patterns(pe: &LookPe) -> Result<(u64, u64), String> {
-    let pin_pat = pets_native::Pattern::parse(LOOK_PIN_PATTERN).map_err(|e| e.to_string())?;
-    let unpin_pat =
-        pets_native::Pattern::parse(LOOK_UNPIN_PATTERN).map_err(|e| e.to_string())?;
-    let mut pins: Vec<u64> = Vec::new();
-    let mut unpins: Vec<u64> = Vec::new();
-    for s in &pe.exec_sections {
-        let len = (s.size as usize).min(LOOK_SCAN_MAX);
-        if len < pin_pat.len() {
-            continue;
+    /// Request one live look swap through the §5.5 transaction with the current pet model.
+    /// Returns `true` only when the request was accepted (a handle exists and the cross-frame
+    /// chain will run); the applied/refused outcome is reported later through
+    /// [`Host::look_wear_result`](pet::Host::look_wear_result), so acceptance is never
+    /// mistaken for the real ped wearing the look.
+    fn look_outfit_wear(&mut self, ped: Ped, look: u32) -> bool {
+        if self.outfit.busy() || look == 0 {
+            return false;
         }
-        let mut buf = vec![0u8; len];
-        if pets_native::read_memory(s.addr, &mut buf).is_err() {
-            continue;
-        }
-        for off in pin_pat.find_all(&buf, 16) {
-            if pins.len() < 16 {
-                pins.push(s.addr + off as u64);
-            }
-        }
-        for off in unpin_pat.find_all(&buf, 16) {
-            if unpins.len() < 16 {
-                unpins.push(s.addr + off as u64);
-            }
-        }
-    }
-    if pins.len() == 1 && unpins.len() == 1 {
-        Ok((pins[0], unpins[0]))
-    } else {
-        Err(format!(
-            "pattern scan: {} pin matches, {} unpin matches (need 1 each)",
-            pins.len(),
-            unpins.len()
-        ))
-    }
-}
-
-fn resolve_look_route() -> Option<LookRoute> {
-    let base = look_game_base();
-    if base == 0 {
-        log_line("k9: look: outfit task route unavailable: ViceHook getGameBase() missing");
-        return None;
-    }
-    let pe = match read_look_pe(base) {
-        Ok(pe) => pe,
-        Err(why) => {
-            log_line(&format!(
-                "k9: look: outfit task route unavailable: PE at 0x{base:X}: {why}"
-            ));
-            return None;
-        }
-    };
-    if pe.machine == 0x8664
-        && pe.magic == 0x020B
-        && pe.timestamp == LOOK_PE_TIMESTAMP
-        && pe.image_size == LOOK_PE_IMAGE_SIZE
-        && look_pattern_at(LOOK_PIN_PREFIX, base + LOOK_RVA_PIN)
-        && look_pattern_at(LOOK_UNPIN_PREFIX, base + LOOK_RVA_UNPIN)
-    {
-        let pin = base + LOOK_RVA_PIN;
-        let unpin = base + LOOK_RVA_UNPIN;
-        log_line(&format!(
-            "k9: look: outfit task route: base=0x{base:X} timestamp=0x{:08X} size=0x{:X} pin=0x{pin:X} unpin=0x{unpin:X} (rva)",
-            pe.timestamp, pe.image_size
-        ));
-        return Some(LookRoute {
-            base,
-            image_size: pe.image_size as u64,
-            pin,
-            unpin,
-            exec_sections: pe.exec_sections,
-        });
-    }
-    match scan_look_engine_patterns(&pe) {
-        Ok((pin, unpin)) => {
-            log_line(&format!(
-                "k9: look: outfit task route: base=0x{base:X} timestamp=0x{:08X} size=0x{:X} pin=0x{pin:X} unpin=0x{unpin:X} (pattern)",
-                pe.timestamp, pe.image_size
-            ));
-            Some(LookRoute {
-                base,
-                image_size: pe.image_size as u64,
-                pin,
-                unpin,
-                exec_sections: pe.exec_sections,
-            })
-        }
-        Err(why) => {
-            log_line(&format!(
-                "k9: look: outfit task route unavailable: build 0x{:08X} size 0x{:X} is not the 1.0.2.1 image; {why}",
-                pe.timestamp, pe.image_size
-            ));
-            None
-        }
-    }
-}
-
-fn look_route() -> Option<&'static LookRoute> {
-    static ROUTE: OnceLock<Option<LookRoute>> = OnceLock::new();
-    ROUTE.get_or_init(resolve_look_route).as_ref()
-}
-
-/// The script TLS slot found on this process (`spawn.cpp` `g_tls_slot`).
-static LOOK_TLS_SLOT: OnceLock<i32> = OnceLock::new();
-
-/// The calling thread's TEB `ThreadLocalStoragePointer` (`gs:[0x58]`).
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn look_tls_array() -> u64 {
-    let tls: u64;
-    // SAFETY: reads the current thread's TEB TLS pointer array slot; no writes, no stack use.
-    unsafe {
-        core::arch::asm!(
-            "mov {}, gs:[0x58]",
-            out(reg) tls,
-            options(nostack, preserves_flags, readonly)
-        );
-    }
-    tls
-}
-
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-fn look_tls_array() -> u64 {
-    0
-}
-
-/// The game TLS block for `slot` on the current thread (fibers can move between OS threads at
-/// a wait, so the array is read each time).
-fn look_tls_block(tls_array: u64, slot: i32) -> u64 {
-    if tls_array < 0x10000 || !(0..128).contains(&slot) {
-        return 0;
-    }
-    pets_native::read_raw_u64(tls_array + slot as u64 * 8).unwrap_or(0)
-}
-
-/// `spawn.cpp` `program_via(slot)` plus the stricter pre-call checks from
-/// `archive-morph/morph.cpp` (`script_program_getter`): the script context's vtable and its slot
-/// 4 getter lie in the game image (the getter in an executable section) and the frame table at
-/// `ctx + 0x40` is a sane, readable span. `strict = false` drops only the frame-table check and
-/// is tried when no slot passes the strict probe.
-fn look_program_via(route: &LookRoute, tls_array: u64, slot: i32, strict: bool) -> u64 {
-    let blk = look_tls_block(tls_array, slot);
-    if blk < 0x10000 {
-        return 0;
-    }
-    let Some(ctx) = pets_native::read_raw_u64(blk + 0x1478) else {
-        return 0;
-    };
-    if ctx < 0x10000 {
-        return 0;
-    }
-    let Some(vtbl) = pets_native::read_raw_u64(ctx) else {
-        return 0;
-    };
-    if !route.in_image(vtbl) || !route.in_image(vtbl + 0x20) {
-        return 0;
-    }
-    let Some(getter) = pets_native::read_raw_u64(vtbl + 0x20) else {
-        return 0;
-    };
-    if !route.is_exec(getter) {
-        return 0;
-    }
-    if strict {
-        let (Some(f0), Some(f1)) = (
-            pets_native::read_raw_u64(ctx + 0x40),
-            pets_native::read_raw_u64(ctx + 0x48),
-        ) else {
-            return 0;
-        };
-        if f0 % 8 != 0 || f1 < f0 {
-            return 0;
-        }
-        let span = f1 - f0;
-        if span > 64 * 0x1000 || span % 0x38 != 0 {
-            return 0;
-        }
-        let mut frames = vec![0u8; (span + 0x38) as usize];
-        if pets_native::read_memory(f0, &mut frames).is_err() {
-            return 0;
-        }
-    }
-    // SAFETY: `getter` lies in an executable section of the game image and was read from the
-    // in-image script context vtable at +0x20; the call is the `uint64_t (*)(ctx)` program
-    // accessor upstream `program_via` calls on the script fiber (stable Rust has no SEH, hence
-    // the checks above).
-    let prog = unsafe {
-        let f: unsafe extern "system" fn(u64) -> u64 = mem::transmute(getter);
-        f(ctx)
-    };
-    if prog < 0x10000 {
-        return 0;
-    }
-    let Some(count) = pets_native::read_raw_u32(prog + 0x144) else {
-        return 0;
-    };
-    let Some(tab) = pets_native::read_raw_u64(prog + 0x148) else {
-        return 0;
-    };
-    if count == 0
-        || count > 64
-        || tab < 0x10000
-        || pets_native::read_raw_bytes(tab, 24).is_none()
-    {
-        return 0;
-    }
-    prog
-}
-
-/// `script_program()` + `g_tls_slot`: the cached slot first, then slots 0..128.
-fn look_find_program(route: &LookRoute) -> (u64, i32, u64) {
-    let tls = look_tls_array();
-    if tls < 0x10000 {
-        return (0, -1, tls);
-    }
-    let cached = LOOK_TLS_SLOT.get().copied();
-    if let Some(slot) = cached {
-        let prog = look_program_via(route, tls, slot, true);
-        if prog != 0 {
-            return (prog, slot, tls);
-        }
-    }
-    for strict in [true, false] {
-        for slot in 0..128 {
-            let prog = look_program_via(route, tls, slot, strict);
-            if prog == 0 {
-                continue;
-            }
-            let _ = LOOK_TLS_SLOT.set(slot);
-            if cached != Some(slot) {
-                log_line(&format!(
-                    "k9: look: TLS script program slot {slot}{}",
-                    if strict { "" } else { " (frame-table check skipped)" }
-                ));
-            }
-            return (prog, slot, tls);
-        }
-    }
-    (0, -1, tls)
-}
-
-struct LiveLookMem;
-
-impl platform::LookMemory for LiveLookMem {
-    fn rd32(&mut self, addr: u64) -> Option<u32> {
-        pets_native::read_raw_u32(addr)
-    }
-
-    fn rd64(&mut self, addr: u64) -> Option<u64> {
-        pets_native::read_raw_u64(addr)
-    }
-}
-
-impl platform::LookHost for K9Host {
-    fn look_ped_exists(&mut self, ped: Ped) -> bool {
-        natives::does_exist(self, ped)
-    }
-
-    fn equipped_look(&mut self, ped: Ped) -> u32 {
-        natives::equipped_look(self, ped)
-    }
-
-    fn request_look_outfit(
-        &mut self,
-        ped: Ped,
-        look: u32,
-    ) -> Result<(u64, u64), platform::LookWearError> {
-        let Some(route) = look_route() else {
-            return Err(platform::LookWearError::NoTaskToken);
-        };
-        let (prog, slot, tls) = look_find_program(route);
-        if prog == 0 {
-            log_line(&format!(
-                "k9: look: no task token — no script program in TLS slots 0..127 (TLS=0x{tls:X})"
-            ));
-            return Err(platform::LookWearError::NoTaskToken);
-        }
-        let token = platform::scan_look_task_token(&mut LiveLookMem, prog, platform::K_OUTFIT_TASK)
-            .unwrap_or(0);
-        if token == 0 {
-            log_line(&format!(
-                "k9: look: no task token — type 0x{:016X} not in script program 0x{prog:X} (slot={slot})",
-                platform::K_OUTFIT_TASK
-            ));
-            return Err(platform::LookWearError::NoTaskToken);
-        }
-        let r = self.raw_native(
-            natives::REQUEST_OUTFIT_FROM_PED,
-            &[ped.a, ped.b, look as u64, 0, token as u64],
-        );
-        let task = r.u64(0);
-        log_line(&format!(
-            "k9: look: REQUEST_OUTFIT_FROM_PED ped={:016X}:{:016X} look={:08X} token={} -> task=0x{:X}",
-            ped.a, ped.b, look, token, task
-        ));
-        if task < 0x10000 || pets_native::read_raw_bytes(task, 0x40).is_none() {
-            return Err(platform::LookWearError::CallFailed { fault: 0, task });
-        }
-        let mut holder = [0u64; 4];
-        // SAFETY: `route.pin` is the engine `pin_task(holder, object)` helper — the RVA was
-        // checked against the 1.0.2.1 PE identity and prologue, or the address matched the
-        // published pattern in an executable section; `holder` is 4 writable cells and `task`
-        // was just read as a live task object (upstream `wear_look`).
-        unsafe {
-            let f: unsafe extern "system" fn(*mut u64, *mut c_void) = mem::transmute(route.pin);
-            f(holder.as_mut_ptr(), task as usize as *mut c_void);
-        }
-        let pin = holder[0] & 0xFFFF_FFFF;
-        if pin == 0 {
-            return Err(platform::LookWearError::PinFailed);
-        }
-        log_line(&format!("k9: look: pinned handle=0x{pin:08X}"));
-        Ok((pin, task))
-    }
-
-    fn poll_look_outfit(&mut self, req: (u64, u64)) -> platform::LookOutfitPoll {
-        let Some(_route) = look_route() else {
-            return platform::LookOutfitPoll::Pending;
-        };
-        let slot = LOOK_TLS_SLOT.get().copied().unwrap_or(-1);
-        let block = look_tls_block(look_tls_array(), slot);
-        let at = platform::resolve_look_strong_handle(&mut LiveLookMem, block, req.0 as u32);
-        if at < 0x10000 {
-            return platform::LookOutfitPoll::Pending;
-        }
-        let Some(bytes) = pets_native::read_raw_bytes(at, 64) else {
-            return platform::LookOutfitPoll::Pending;
-        };
-        let mut q = [0u64; 8];
-        for (i, cell) in q.iter_mut().enumerate() {
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-            *cell = u64::from_le_bytes(raw);
-        }
-        platform::decode_look_task(&q)
-    }
-
-    fn apply_look_outfit(&mut self, ped: Ped, outfit: (u64, u64)) -> bool {
-        self.raw_native(
-            natives::APPLY_INVENTORY_ITEM_TO_PED,
-            &[ped.a, ped.b, outfit.0, outfit.1, 0],
+        self.look_result = None;
+        let model = crate::vise_native(
+            pets_abi::natives::ENTITY::GET_ENTITY_MODEL,
+            &[ped.a, ped.b],
         )
-        .bool(0)
-    }
-
-    fn release_look_outfit(&mut self, outfit: (u64, u64)) {
-        let _ = self.raw_native(natives::RELEASE_OUTFIT, &[outfit.0, outfit.1]);
-    }
-
-    fn unpin_look_outfit(&mut self, req: (u64, u64)) {
-        let Some(route) = look_route() else {
-            return;
+        .u64(0);
+        let fallback_id = format!("pets.outfit.unresolved.{look:08X}");
+        let Some(catalog) = crate::assets::catalog() else {
+            log_line(&outfit::refused_log(&fallback_id, "catalog_unavailable"));
+            self.look_result = Some((ped, look, false));
+            return false;
         };
-        let mut holder = [req.0, 0, 0, 0];
-        // SAFETY: `route.unpin` is the engine `unpin_task(holder, null)` helper verified like
-        // the pin; `holder[0]` is the pin handle returned by `pin_task`. Unpinning with the
-        // saved handle is what upstream `look_done` does.
-        unsafe {
-            let f: unsafe extern "system" fn(*mut u64, *mut c_void) = mem::transmute(route.unpin);
-            f(holder.as_mut_ptr(), std::ptr::null_mut());
+        let choice = match outfit::resolve_look(catalog, model, look) {
+            Ok(choice) => choice,
+            Err(err) => {
+                log_line(&outfit::refused_log(&fallback_id, err.as_str()));
+                self.look_result = Some((ped, look, false));
+                return false;
+            }
+        };
+        let caps = pets_core::state::active_capabilities();
+        let species = self.look_species();
+        let uid = self.settings.active_uid.clone();
+        let _ = self.outfit.confirm(&caps, &species, &uid, &choice);
+        let accepted = self.outfit.tx.phase == OutfitPhase::Requested
+            && self.outfit.tx.request.is_some();
+        if self.outfit.busy() {
+            // Accepted requests are polled/applied/released on later frames; a refusal without
+            // a request handle is returned to idle by the next `OutfitHost::tick`.
+            self.outfit_ped = Some(ped);
         }
-        log_line(&format!("k9: look: unpinned handle=0x{:08X}", req.0));
+        if !accepted {
+            self.look_result = Some((ped, look, false));
+        }
+        accepted
     }
+
+    /// Cross-frame progress for the live outfit transaction (runs outside `pet::pet_tick`).
+    fn look_outfit_advance(&mut self) {
+        let Some(ped) = self.outfit_ped else { return };
+        let before = self.outfit.tx.phase;
+        let look = self.outfit.tx.choice.as_ref().map(|c| c.look);
+        let _ = self.outfit.tick(ped);
+        let after = self.outfit.tx.phase;
+        if let Some(look) = look {
+            let outcome = match (before, after) {
+                // `outfit: applied` + `outfit: saved` happened on this frame.
+                (_, OutfitPhase::Saved) => Some(true),
+                // Refused: `outfit: refused ... reason=...` was logged by the transaction.
+                (_, OutfitPhase::Refused) => Some(false),
+                // The later-frame release ended the transaction; `Saved` before it means the
+                // apply succeeded, `Refused` before it means it failed.
+                (OutfitPhase::Saved, OutfitPhase::Idle) => Some(true),
+                (OutfitPhase::Refused, OutfitPhase::Idle) => Some(false),
+                _ => None,
+            };
+            if let Some(applied) = outcome {
+                self.look_result = Some((ped, look, applied));
+            }
+        }
+        if !self.outfit.busy() {
+            self.outfit_ped = None;
+        }
+    }
+}
+
+/// Disable / shutdown path: release a live outfit request exactly once and tell the look tick
+/// the request failed so it is retried after re-enable. A refused request has no handle left
+/// (`cancel()` returns `None`) so nothing is released twice.
+pub(crate) fn release_outfit_on_disable(
+    outfit: &mut crate::adapters::vise_outfits::OutfitHost,
+    outfit_ped: &mut Option<Ped>,
+    look_result: &mut Option<(Ped, u32, bool)>,
+) -> Vec<String> {
+    let ped = outfit_ped.take();
+    let look = outfit.tx.choice.as_ref().map(|c| c.look);
+    let phase = outfit.tx.phase;
+    let logs = outfit.rollback();
+    if let (Some(ped), Some(look)) = (ped, look) {
+        if phase != OutfitPhase::Idle {
+            *look_result = Some((ped, look, false));
+        }
+    }
+    logs
 }
 
 impl platform::ViceHook for K9Host {
@@ -1492,15 +1286,26 @@ impl pet::Host for K9Host {
     }
 
     fn look_tick(&mut self) {
-        platform::look_tick(self);
+        // §5.5 cross-frame progress runs from `K9Host::tick` outside the pet lock; nothing is
+        // driven from inside `pet::pet_tick` (the commit locks the live pet roster).
     }
 
     fn look_busy(&mut self) -> bool {
-        platform::look_busy()
+        self.outfit.busy()
     }
 
     fn wear_look(&mut self, ped: Ped, look: u32) -> bool {
-        platform::wear_look(self, ped, look)
+        self.look_outfit_wear(ped, look)
+    }
+
+    fn look_wear_result(&mut self, ped: Ped, look: u32) -> Option<bool> {
+        match self.look_result {
+            Some((p, l, applied)) if p.a == ped.a && p.b == ped.b && l == look => {
+                self.look_result = None;
+                Some(applied)
+            }
+            _ => None,
+        }
     }
 
     fn equipped_look(&mut self, ped: Ped) -> u32 {

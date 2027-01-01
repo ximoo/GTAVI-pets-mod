@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use pets_abi::{limits::KEY_EVENT_QUEUE_MAX, vise_draw_api_v1};
 use pets_core::api::legacy::gamepad::{
-    self, Device, GamepadConfig, GamepadState, NavAction, NavLayer, PadBindings,
+    self, Device, GamepadConfig, GamepadState, NavAction, NavLayer,
 };
 use pets_core::api::legacy::input::{
     coexist_bound_vks, consume_layer, Action, ConsumeLayer, KeyEvent, KeyMap,
@@ -143,36 +143,28 @@ pub fn is_pad_vk(vk: i32) -> bool {
     gamepad_cfg().is_pad_vk(vk)
 }
 
+/// Repeat interval for an analog-stick direction while the settings page is open, so holding
+/// the stick steps a value at a readable rate instead of every script tick.
+const STICK_NAV_REPEAT_MS: u64 = 300;
+
 struct GamepadRuntime {
     cfg: &'static GamepadConfig,
-    bindings: PadBindings,
     state: GamepadState,
+    /// Stick-driven settings-page navigation: last emitted direction VK and next repeat time.
+    stick_vk: i32,
+    stick_next_ms: u64,
 }
 
 impl GamepadRuntime {
     fn new() -> Self {
-        let cfg = gamepad_cfg();
-        let mut bindings = PadBindings::default_with_config(cfg);
-        let path = settings::ini_path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let mut in_pad = false;
-            let pairs: Vec<(String, String)> = text
-                .lines()
-                .filter_map(|line| {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                        in_pad = trimmed.eq_ignore_ascii_case("[gamepad]");
-                        return None;
-                    }
-                    if !in_pad {
-                        return None;
-                    }
-                    trimmed.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                })
-                .collect();
-            bindings.load_from_pairs(pairs, &settings::keymap(), cfg);
+        // Gamepad bindings live in the single runtime `KeyMap` (`[keys] action=vk,pad`),
+        // never in a second table here.
+        Self {
+            cfg: gamepad_cfg(),
+            state: GamepadState::default(),
+            stick_vk: 0,
+            stick_next_ms: 0,
         }
-        Self { cfg, bindings, state: GamepadState::default() }
     }
 }
 
@@ -188,12 +180,53 @@ struct GamepadPoll {
     down_edges: Vec<i32>,
     up_edges: Vec<i32>,
     interact_vks: Vec<i32>,
+    /// Pad edges (D-Pad / A / B / stick / menu toggle) routed to the settings page key handler.
+    settings_vks: Vec<i32>,
     capture_vks: Vec<i32>,
     pad_vks: Vec<i32>,
     cleared: bool,
+    /// MenuToggle pad edge with no menu open: open the L1 interaction menu.
+    open_l1: bool,
+}
+
+fn push_unique(out: &mut Vec<i32>, vk: i32) {
+    if !out.contains(&vk) {
+        out.push(vk);
+    }
+}
+
+/// Single winning layer for one rising gamepad edge, in the same strict priority as
+/// `input::consume_layer`: rebind capture > edit > L1 interaction menu > L2 settings page > L0.
+/// A native UI menu blocks every layer except an active PETs capture/edit/settings layer; an
+/// unmuted frame with no higher PETs layer belongs to L0 (which includes the host-tracked
+/// coexist `PadX` hold, never dispatched as an action by this classifier).
+fn pad_edge_owner(layers: &LayerState) -> Option<ConsumeLayer> {
+    if layers.ui_menu_open && !(layers.rebind_capture || layers.editing || layers.settings_page) {
+        return None;
+    }
+    if layers.rebind_capture {
+        return Some(ConsumeLayer::RebindCapture);
+    }
+    if layers.editing {
+        return Some(ConsumeLayer::Edit);
+    }
+    if layers.interact_menu {
+        return Some(ConsumeLayer::InteractMenu);
+    }
+    if layers.settings_page {
+        return Some(ConsumeLayer::SettingsPage);
+    }
+    Some(ConsumeLayer::L0)
 }
 
 /// Script-tick polling of declared `PAD::*` queries. Never called from `on_key` or `on_hud`.
+///
+/// Edges come from `PAD::IS_CONTROL_PRESSED` sampled every tick and compared with the previous
+/// tick, never from `PAD::IS_CONTROL_JUST_PRESSED` (true only on the game frame of the press,
+/// which a script tick can miss — `VISE CHANGELOG.md:537`). `PAD::IS_USING_KEYBOARD_AND_MOUSE`
+/// is a constant-0 stub in 1.0.2.1, so the active device is derived from input activity: a
+/// keyboard event within `keyboard_attribution_ms` owns the tick, any pressed control action
+/// marks the gamepad.
 fn poll_gamepad(
     port: &dyn GamepadPort,
     layers: &LayerState,
@@ -206,24 +239,23 @@ fn poll_gamepad(
     let mut out = GamepadPoll::default();
     let mut rt = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
     out.pad_vks = rt.cfg.buttons.iter().map(|b| b.pad_vk).collect();
-    let muted = ui_open || !foreground || layers.ui_menu_open;
+    // The settings page lives inside `ui_open`, but its D-Pad / A / B / stick navigation must
+    // keep polling; only the VISE pause menu (`ui_menu_open`), a non-settings `ui_open` overlay,
+    // or an unfocused game window silences the pad and clears held state.
+    let muted = !foreground || layers.ui_menu_open || (ui_open && !layers.settings_page);
 
-    if let Some(using_km) = port.using_keyboard_and_mouse() {
-        let device = Device::from_keyboard_mouse(using_km, rt.cfg.keyboard_when_true);
-        if let Some(line) = rt.state.set_device(device) {
-            out.logs.push(line);
-            if device == Device::Gamepad {
-                out.logs.push(rt.cfg.load_log());
-            }
-        }
-        if !rt.state.device_logged {
-            out.logs.push(rt.state.first_device_log());
-        }
-    }
-    if muted || rt.state.device != Device::Gamepad {
-        let reason = if !foreground { "focus_lost" } else if ui_open { "pause" } else { "device_keyboard" };
+    if muted {
+        let reason = if !foreground {
+            "focus_lost"
+        } else if layers.ui_menu_open {
+            "ui_menu"
+        } else {
+            "pause"
+        };
         let held = rt.state.clear(reason);
-        if !held.is_empty() || !out.up_edges.is_empty() {
+        rt.stick_vk = 0;
+        rt.stick_next_ms = 0;
+        if !held.is_empty() {
             out.up_edges.extend(held);
             out.cleared = true;
             out.logs.push(format!("gamepad: cleared reason={reason}"));
@@ -231,48 +263,101 @@ fn poll_gamepad(
         return out;
     }
 
-    if rt.cfg.signature_confirmed {
-        if let Some(b) = rt.cfg.nav_button("confirm") {
-            let _ = port.set_prompt_action(&b.button, "action.confirm");
-        }
-    }
-
+    let keyboard_owns = rt.state.keyboard_recent(now_ms, rt.cfg.keyboard_attribution_ms);
+    let mut pressed_now: Vec<(i32, bool)> = Vec::with_capacity(rt.cfg.buttons.len());
+    let mut any_pressed = false;
     for b in &rt.cfg.buttons {
         let pressed = port.control(&b.button, GamepadQuery::Pressed).unwrap_or(false);
-        let just_pressed = port.control(&b.button, GamepadQuery::JustPressed).unwrap_or(false);
-        if pressed {
-            if rt.state.press(b.pad_vk, now_ms) {
-                out.down_edges.push(b.pad_vk);
-                if let Some((action, _)) = gamepad::consume_pad_edge(b.pad_vk, km, &rt.bindings, layers) {
-                    out.logs.push(gamepad::poll_log(action, b.pad_vk, true));
-                }
-            }
-        } else if rt.state.release(b.pad_vk) {
-            out.up_edges.push(b.pad_vk);
-            if let Some((action, _)) = gamepad::consume_pad_edge(b.pad_vk, km, &rt.bindings, layers) {
-                out.logs.push(gamepad::poll_log(action, b.pad_vk, false));
-            }
+        any_pressed |= pressed;
+        pressed_now.push((b.pad_vk, pressed));
+    }
+
+    // `PAD::IS_USING_KEYBOARD_AND_MOUSE` is a constant-0 stub in 1.0.2.1: the production port
+    // returns `None` and the active device is derived from input activity.
+    let device = match port.using_keyboard_and_mouse() {
+        Some(using_km) => Device::from_keyboard_mouse(using_km, rt.cfg.keyboard_when_true),
+        None if keyboard_owns => Device::Keyboard,
+        None if any_pressed => Device::Gamepad,
+        None => rt.state.device,
+    };
+    if let Some(line) = rt.state.set_device(device) {
+        out.logs.push(line);
+        if device == Device::Gamepad {
+            out.logs.push(rt.cfg.load_log());
         }
-        if just_pressed {
-            if let Some((_, layer)) = gamepad::consume_pad_edge(b.pad_vk, km, &rt.bindings, layers) {
-                match layer {
-                    ConsumeLayer::InteractMenu => out.interact_vks.push(b.pad_vk),
-                    ConsumeLayer::RebindCapture | ConsumeLayer::Edit => {
-                        out.capture_vks.push(b.pad_vk)
+    }
+    if !rt.state.device_logged {
+        out.logs.push(rt.state.first_device_log());
+    }
+
+    if device != Device::Gamepad {
+        let reason = if keyboard_owns { "keyboard" } else { "device_keyboard" };
+        let held = rt.state.clear(reason);
+        rt.stick_vk = 0;
+        rt.stick_next_ms = 0;
+        if !held.is_empty() {
+            out.up_edges.extend(held);
+            out.cleared = true;
+            out.logs.push(format!("gamepad: cleared reason={reason}"));
+        }
+        return out;
+    }
+
+    let menu_pad = km.pad(Action::MenuToggle);
+    for (vk, pressed) in pressed_now {
+        if pressed {
+            if rt.state.press(vk, now_ms) {
+                let nav = rt
+                    .cfg
+                    .button_by_vk(vk)
+                    .and_then(|b| NavAction::from_nav(&b.nav));
+                // Each rising pad edge has exactly one winning layer; only L0-owned edges are
+                // forwarded to K9Host (`down_edges`). Navigation edges go only to the winning
+                // settings / interact-menu layer, never to both. `consume_pad_edge` is used
+                // solely to attribute the poll log line.
+                let owner = pad_edge_owner(layers);
+                if let Some((action, _)) = gamepad::consume_pad_edge(vk, km, layers) {
+                    out.logs.push(gamepad::poll_log(action, vk, true));
+                }
+                match owner {
+                    Some(ConsumeLayer::RebindCapture) | Some(ConsumeLayer::Edit) => {
+                        push_unique(&mut out.capture_vks, vk);
                     }
-                    ConsumeLayer::L0 => {
-                        if !out.down_edges.contains(&b.pad_vk) {
-                            out.down_edges.push(b.pad_vk);
+                    Some(ConsumeLayer::InteractMenu) => {
+                        if menu_pad == Some(vk) || nav.is_some() {
+                            push_unique(&mut out.interact_vks, vk);
                         }
                     }
-                    ConsumeLayer::SettingsPage => {}
+                    Some(ConsumeLayer::SettingsPage) => {
+                        if menu_pad == Some(vk) || nav.is_some() {
+                            push_unique(&mut out.settings_vks, vk);
+                        }
+                    }
+                    Some(ConsumeLayer::L0) => {
+                        // The pad MenuToggle follows the keyboard `MenuToggle` routing exactly:
+                        // it opens L1 and never reaches the K9 overlay menu toggle in
+                        // `input_tick`.
+                        if menu_pad == Some(vk) {
+                            out.open_l1 = true;
+                        } else {
+                            out.down_edges.push(vk);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(nav) = nav {
+                    let focus = rt.state.nav_step(nav, rows);
+                    if rows > 0 || rt.state.layer == NavLayer::Preview {
+                        out.logs.push(gamepad::nav_log(rt.state.layer, focus));
+                    }
                 }
             }
-            if let Some(nav) = NavAction::from_nav(&b.nav) {
-                let focus = rt.state.nav_step(nav, rows);
-                if rows > 0 || rt.state.layer == NavLayer::Preview {
-                    out.logs.push(gamepad::nav_log(rt.state.layer, focus));
-                }
+        } else if rt.state.release(vk) {
+            if menu_pad != Some(vk) {
+                out.up_edges.push(vk);
+            }
+            if let Some((action, _)) = gamepad::consume_pad_edge(vk, km, layers) {
+                out.logs.push(gamepad::poll_log(action, vk, false));
             }
         }
     }
@@ -285,6 +370,22 @@ fn poll_gamepad(
             let cfg = rt.cfg;
             rt.state.apply_axis(dx, dy, cfg);
             out.logs.push(gamepad::nav_log(NavLayer::Preview, rt.state.focus));
+        }
+        // Settings page stick: emit the matching D-Pad VK once per press and on a fixed repeat.
+        if layers.settings_page {
+            match gamepad::stick_nav_vk(dx, dy) {
+                Some(vk) => {
+                    if vk != rt.stick_vk || now_ms >= rt.stick_next_ms {
+                        push_unique(&mut out.settings_vks, vk);
+                        rt.stick_vk = vk;
+                        rt.stick_next_ms = now_ms.saturating_add(STICK_NAV_REPEAT_MS);
+                    }
+                }
+                None => {
+                    rt.stick_vk = 0;
+                    rt.stick_next_ms = 0;
+                }
+            }
         }
     }
     out
@@ -476,6 +577,19 @@ pub fn tick(ui_open: bool, zh: bool, dt: f32) {
         for vk in &poll.capture_vks {
             settings::set_captured_key(*vk);
         }
+        // Pad MenuToggle edge mirrors the keyboard path: request L1 (assembled on the next
+        // refresh because dual-protagonist detection calls natives).
+        if poll.open_l1 && !rt.interaction_open {
+            rt.open_requested = true;
+            rt.last_layer = Some(ConsumeLayer::InteractMenu);
+        }
+    }
+    // Settings-page pad navigation (D-Pad / A / B / stick and the MenuToggle pad button) is
+    // routed through the same `settings::on_key` entry the keyboard uses.
+    if !poll.settings_vks.is_empty() && settings::page_open() {
+        for &vk in &poll.settings_vks {
+            settings::on_key(vk as u32, 1, 0);
+        }
     }
     let consumed = with_host(|h| {
         for ev in events {
@@ -520,6 +634,13 @@ pub fn tick(ui_open: bool, zh: bool, dt: f32) {
 pub fn on_key(key: u32, down: bool, up: bool) {
     let cfg = gamepad_cfg();
     let vk = key as i32;
+    // Last-input-device tracking: this callback only carries keyboard events, so the gamepad
+    // poll attributes control reads near it to the keyboard instead of a pad press.
+    gamepad_runtime()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .state
+        .note_keyboard(settings::now_ms());
     if up {
         // Pad key-up must reach K9Host so `self.pad` bits and hold timers clear; all other
         // key-up events remain owned by the native game.
@@ -611,7 +732,10 @@ fn dispatch_row_action(rt: &mut Runtime, action: &str, _km: &KeyMap) {
 }
 
 fn interact_menu_key(rt: &mut Runtime, vk: i32, km: &KeyMap) {
-    let close = km.vk(Action::MenuToggle) == Some(vk) || vk == VK_ESCAPE || vk == VK_PAD_B;
+    let close = km.vk(Action::MenuToggle) == Some(vk)
+        || km.pad(Action::MenuToggle) == Some(vk)
+        || vk == VK_ESCAPE
+        || vk == VK_PAD_B;
     if close {
         rt.interaction_open = false;
         rt.interaction_state = None;
@@ -941,7 +1065,6 @@ mod tests {
     struct PollingPort {
         device: Option<bool>,
         pressed: bool,
-        just_pressed: bool,
         axis_x: f32,
         axis_y: f32,
     }
@@ -950,14 +1073,34 @@ mod tests {
         fn using_keyboard_and_mouse(&self) -> Option<bool> {
             self.device
         }
-        fn control(&self, _button: &str, query: GamepadQuery) -> Option<bool> {
-            match query {
-                GamepadQuery::JustPressed => Some(self.just_pressed),
-                _ => Some(self.pressed),
-            }
+        fn control(&self, _button: &str, _query: GamepadQuery) -> Option<bool> {
+            Some(self.pressed)
         }
         fn axis(&self, axis: &str) -> Option<f32> {
             if axis == "LX" { Some(self.axis_x) } else { Some(self.axis_y) }
+        }
+        fn set_prompt_action(&self, _button: &str, _action_key: &str) -> bool {
+            false
+        }
+    }
+
+    /// Port that answers per button name so one button can be held at a time.
+    struct NamedPort {
+        down: Vec<String>,
+    }
+
+    impl GamepadPort for NamedPort {
+        fn using_keyboard_and_mouse(&self) -> Option<bool> {
+            None // production path: device comes from input activity
+        }
+        fn control(&self, button: &str, query: GamepadQuery) -> Option<bool> {
+            if query != GamepadQuery::Pressed {
+                return None; // edges are derived from Pressed, never from JustPressed
+            }
+            Some(self.down.iter().any(|b| b == button))
+        }
+        fn axis(&self, _axis: &str) -> Option<f32> {
+            Some(0.0)
         }
         fn set_prompt_action(&self, _button: &str, _action_key: &str) -> bool {
             false
@@ -975,7 +1118,6 @@ mod tests {
         let port = PollingPort {
             device: Some(false),
             pressed: true,
-            just_pressed: true,
             axis_x: 0.75,
             axis_y: 0.0,
         };
@@ -985,7 +1127,8 @@ mod tests {
         assert!(poll.logs.iter().any(|l| l == "input: device=gamepad active=1"));
         assert!(poll.logs.iter().any(|l| l.starts_with("gamepad: poll action=")));
         assert!(poll.logs.iter().any(|l| l.starts_with("gamepad: nav layer=")));
-        assert!(!poll.down_edges.is_empty());
+        assert!(!poll.settings_vks.is_empty(), "settings layer owns the pad edges");
+        assert!(poll.down_edges.is_empty(), "L2 edges must not leak to L0");
     }
 
     #[test]
@@ -999,7 +1142,7 @@ mod tests {
             gp.state.device = Device::Gamepad;
             gp.state.press(pad, 1000);
         }
-        let port = PollingPort { device: Some(true), pressed: false, just_pressed: false, axis_x: 0.0, axis_y: 0.0 };
+        let port = PollingPort { device: Some(true), pressed: false, axis_x: 0.0, axis_y: 0.0 };
         let km = settings::keymap();
         let poll = poll_gamepad(&port, &LayerState::default(), &km, 1100, false, true, 0);
         assert!(poll.cleared);
@@ -1015,5 +1158,300 @@ mod tests {
         let poll = poll_gamepad(&port, &LayerState::default(), &km, 2100, false, false, 0);
         assert!(poll.cleared);
         assert!(poll.logs.iter().any(|l| l.contains("reason=focus_lost")));
+    }
+
+    #[test]
+    fn activity_derived_device_emits_edges_and_keyboard_owns_attribution() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+            gp.state = GamepadState::default();
+        }
+        let km = settings::keymap();
+        let layers = LayerState::default();
+        // No native device answer: an idle tick logs the keyboard once and emits no edge.
+        let idle = NamedPort { down: Vec::new() };
+        let poll = poll_gamepad(&idle, &layers, &km, 10_000, false, true, 0);
+        assert!(poll.logs.iter().any(|l| l == "input: device=keyboard active=0"));
+        assert!(poll.down_edges.is_empty());
+        // A pressed control action marks the gamepad, logs the change and raises a down edge.
+        let y = gamepad_cfg().button("Y").unwrap().button.clone();
+        let held = NamedPort { down: vec![y.clone()] };
+        let poll = poll_gamepad(&held, &layers, &km, 10_100, false, true, 0);
+        assert!(poll.logs.iter().any(|l| l == "input: device=gamepad active=1"));
+        assert_eq!(poll.down_edges, vec![gamepad_cfg().button("Y").unwrap().pad_vk]);
+        // Releasing raises an up edge.
+        let poll = poll_gamepad(&idle, &layers, &km, 10_200, false, true, 0);
+        assert_eq!(poll.up_edges, vec![gamepad_cfg().button("Y").unwrap().pad_vk]);
+        // Holding again, then a keyboard event inside the attribution window owns the tick:
+        // the pad read is not a gamepad press and the held state is cleared.
+        let poll = poll_gamepad(&held, &layers, &km, 10_300, false, true, 0);
+        assert!(poll.down_edges.contains(&gamepad_cfg().button("Y").unwrap().pad_vk));
+        gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner()).state.note_keyboard(10_350);
+        let poll = poll_gamepad(&held, &layers, &km, 10_400, false, true, 0);
+        assert!(poll.cleared);
+        assert!(poll.logs.iter().any(|l| l == "input: device=keyboard active=0"));
+        assert!(poll.logs.iter().any(|l| l.contains("reason=keyboard")));
+        assert!(poll.down_edges.is_empty());
+        // Outside the window the same held button is a gamepad press again.
+        let poll = poll_gamepad(&held, &layers, &km, 10_900, false, true, 0);
+        assert!(poll.logs.iter().any(|l| l == "input: device=gamepad active=1"));
+        assert!(poll.down_edges.contains(&gamepad_cfg().button("Y").unwrap().pad_vk));
+    }
+
+    #[test]
+    fn l1_menu_routes_dpad_and_confirm_back_pad_edges() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+            gp.state = GamepadState::default();
+            gp.state.device = Device::Gamepad;
+        }
+        let km = settings::keymap();
+        let layers = LayerState { interact_menu: true, ..Default::default() };
+        let a = gamepad_cfg().button("A").unwrap().button.clone();
+        let down_btn = gamepad_cfg().button("DPAD_DOWN").unwrap().button.clone();
+        let port = NamedPort { down: vec![a.clone(), down_btn.clone()] };
+        let poll = poll_gamepad(&port, &layers, &km, 20_000, false, true, 4);
+        assert!(poll.interact_vks.contains(&gamepad_cfg().button("A").unwrap().pad_vk));
+        assert!(poll.interact_vks.contains(&gamepad_cfg().button("DPAD_DOWN").unwrap().pad_vk));
+        assert!(poll.logs.iter().any(|l| l.starts_with("gamepad: nav layer=")));
+        // Rising edge only once while held.
+        let poll = poll_gamepad(&port, &layers, &km, 20_050, false, true, 4);
+        assert!(poll.interact_vks.is_empty());
+        assert!(poll.down_edges.is_empty());
+    }
+
+    #[test]
+    fn on_key_notes_keyboard_activity_for_device_tracking() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner()).state.last_keyboard_ms = 0;
+        on_key(VK_RETURN as u32, true, false);
+        assert_ne!(
+            gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner()).state.last_keyboard_ms,
+            0
+        );
+    }
+
+    struct StickPort {
+        x: f32,
+        y: f32,
+    }
+
+    impl GamepadPort for StickPort {
+        fn using_keyboard_and_mouse(&self) -> Option<bool> {
+            None
+        }
+        fn control(&self, _button: &str, _query: GamepadQuery) -> Option<bool> {
+            Some(false)
+        }
+        fn axis(&self, axis: &str) -> Option<f32> {
+            Some(if axis == "LX" { self.x } else { self.y })
+        }
+        fn set_prompt_action(&self, _button: &str, _action_key: &str) -> bool {
+            false
+        }
+    }
+
+    fn reset_gamepad_state() {
+        let mut gp = gamepad_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        gp.state = GamepadState::default();
+        gp.state.device = Device::Gamepad;
+        gp.stick_vk = 0;
+        gp.stick_next_ms = 0;
+    }
+
+    #[test]
+    fn settings_page_pad_dpad_confirm_back_and_stick_stay_live() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gamepad_state();
+        let km = settings::keymap();
+        let layers = LayerState { settings_page: true, ..Default::default() };
+        let b = |name: &str| gamepad_cfg().button(name).unwrap().button.clone();
+        let vk = |name: &str| gamepad_cfg().button(name).unwrap().pad_vk;
+        let port = NamedPort { down: vec![b("DPAD_DOWN"), b("A"), b("B")] };
+        // `ui_open` is true while the settings page is on screen: polling must not be muted.
+        let poll = poll_gamepad(&port, &layers, &km, 30_000, true, true, 0);
+        assert!(!poll.cleared);
+        assert!(poll.settings_vks.contains(&vk("DPAD_DOWN")));
+        assert!(poll.settings_vks.contains(&vk("A")));
+        assert!(poll.settings_vks.contains(&vk("B")));
+        // Navigation edges belong to the single winning settings layer only: never L0/L1.
+        assert!(!poll.down_edges.contains(&vk("DPAD_DOWN")));
+        assert!(!poll.down_edges.contains(&vk("A")));
+        assert!(poll.interact_vks.is_empty());
+        assert!(poll.down_edges.is_empty());
+
+        // Stick direction is routed as its D-Pad VK once per press and on a fixed repeat.
+        let right = pets_core::api::legacy::input::VK_PAD_DRIGHT;
+        let stick = StickPort { x: 0.8, y: 0.0 };
+        let poll = poll_gamepad(&stick, &layers, &km, 31_000, true, true, 0);
+        assert!(poll.settings_vks.contains(&right));
+        let poll = poll_gamepad(&stick, &layers, &km, 31_050, true, true, 0);
+        assert!(poll.settings_vks.is_empty(), "no per-tick stick spam");
+        let poll =
+            poll_gamepad(&stick, &layers, &km, 31_000 + STICK_NAV_REPEAT_MS, true, true, 0);
+        assert!(poll.settings_vks.contains(&right));
+
+        // The VISE pause menu still mutes the pad and clears held state.
+        let poll = poll_gamepad(&port, &layers, &km, 31_900, true, true, 0);
+        assert!(!poll.cleared && !poll.settings_vks.is_empty(), "buttons are held again");
+        let ui = LayerState { ui_menu_open: true, ..layers };
+        let poll = poll_gamepad(&port, &ui, &km, 32_000, true, true, 0);
+        assert!(poll.cleared);
+        assert!(poll.settings_vks.is_empty());
+        assert!(poll.down_edges.is_empty());
+    }
+
+    #[test]
+    fn pad_menu_toggle_opens_and_closes_l1_like_the_keyboard_key() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gamepad_state();
+        let km = settings::keymap();
+        let lb = km.pad(Action::MenuToggle).expect("MenuToggle has the config default pad (LB)");
+        assert_eq!(lb, gamepad_cfg().button("LB").unwrap().pad_vk);
+        let lb_btn = gamepad_cfg().button("LB").unwrap().button.clone();
+        let idle = NamedPort { down: Vec::new() };
+        // No menu open: the pad MenuToggle asks the tick to open L1.
+        let port = NamedPort { down: vec![lb_btn.clone()] };
+        let poll = poll_gamepad(&port, &LayerState::default(), &km, 40_000, false, true, 0);
+        assert!(poll.open_l1);
+        assert!(
+            !poll.down_edges.contains(&lb),
+            "MenuToggle pad must not reach the K9 overlay menu toggle"
+        );
+        // Held: no repeated open request; released: no stray host up edge.
+        let poll = poll_gamepad(&port, &LayerState::default(), &km, 40_050, false, true, 0);
+        assert!(!poll.open_l1);
+        let poll = poll_gamepad(&idle, &LayerState::default(), &km, 40_100, false, true, 0);
+        assert!(!poll.up_edges.contains(&lb));
+        // L1 open: the same pad button is routed to `interact_menu_key` (closes L1).
+        let l1 = LayerState { interact_menu: true, ..Default::default() };
+        let poll = poll_gamepad(&port, &l1, &km, 40_200, false, true, 0);
+        assert!(poll.interact_vks.contains(&lb));
+        assert!(!poll.open_l1);
+    }
+
+    #[test]
+    fn l1_open_pad_y_x_rb_never_leaks_to_l0_host() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gamepad_state();
+        let km = settings::keymap();
+        let layers = LayerState { interact_menu: true, ..Default::default() };
+        let b = |name: &str| gamepad_cfg().button(name).unwrap().button.clone();
+        let port = NamedPort { down: vec![b("Y"), b("X"), b("RB")] };
+        let poll = poll_gamepad(&port, &layers, &km, 50_000, false, true, 4);
+        assert!(
+            poll.down_edges.is_empty(),
+            "L1 owns every non-nav edge: no L0 host dispatch for Y/X/RB"
+        );
+        assert!(poll.interact_vks.is_empty(), "non-nav buttons are not L1 menu actions");
+        assert!(poll.settings_vks.is_empty());
+        let idle = NamedPort { down: Vec::new() };
+        let poll = poll_gamepad(&idle, &layers, &km, 50_100, false, true, 4);
+        assert!(poll.down_edges.is_empty());
+    }
+
+    #[test]
+    fn edit_state_consumes_pad_y_x_and_rebind_beats_all_layers() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gamepad_state();
+        let km = settings::keymap();
+        let b = |name: &str| gamepad_cfg().button(name).unwrap().button.clone();
+        let vk = |name: &str| gamepad_cfg().button(name).unwrap().pad_vk;
+        let port = NamedPort { down: vec![b("Y"), b("X")] };
+        // Editing the pet name: Y/X are consumed by the edit layer, never L0.
+        let editing = LayerState { editing: true, ..Default::default() };
+        let poll = poll_gamepad(&port, &editing, &km, 51_000, false, true, 0);
+        assert!(poll.down_edges.is_empty(), "edit state blocks L0 hotkeys");
+        assert!(poll.interact_vks.is_empty());
+        assert!(poll.settings_vks.is_empty());
+        assert!(poll.capture_vks.contains(&vk("Y")));
+        assert!(poll.capture_vks.contains(&vk("X")));
+        assert!(!poll.open_l1);
+
+        let idle = NamedPort { down: Vec::new() };
+        let _ = poll_gamepad(&idle, &editing, &km, 51_050, false, true, 0);
+        // Strict priority: rebind capture wins over edit > L1 > L2 and L0.
+        let all = LayerState {
+            rebind_capture: true,
+            editing: true,
+            interact_menu: true,
+            settings_page: true,
+            ..Default::default()
+        };
+        let poll = poll_gamepad(&port, &all, &km, 51_100, false, true, 0);
+        assert!(poll.capture_vks.contains(&vk("Y")) && poll.capture_vks.contains(&vk("X")));
+        assert!(poll.interact_vks.is_empty());
+        assert!(poll.settings_vks.is_empty());
+        assert!(poll.down_edges.is_empty());
+    }
+
+    #[test]
+    fn l2_settings_pad_a_routes_only_to_settings_not_l1_or_l0() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gamepad_state();
+        let km = settings::keymap();
+        let b = |name: &str| gamepad_cfg().button(name).unwrap().button.clone();
+        let vk = |name: &str| gamepad_cfg().button(name).unwrap().pad_vk;
+        let port = NamedPort { down: vec![b("A"), b("DPAD_DOWN")] };
+        let settings = LayerState { settings_page: true, ..Default::default() };
+        let poll = poll_gamepad(&port, &settings, &km, 52_000, true, true, 14);
+        assert!(poll.settings_vks.contains(&vk("A")));
+        assert!(poll.settings_vks.contains(&vk("DPAD_DOWN")));
+        assert!(poll.interact_vks.is_empty(), "A must not reach L1 menu dispatch");
+        assert!(poll.down_edges.is_empty(), "settings nav must not leak to L0");
+        let idle = NamedPort { down: Vec::new() };
+        let _ = poll_gamepad(&idle, &settings, &km, 52_050, true, true, 14);
+
+        // Overlapping layers: one winner only, per L1 > L2 priority (never both).
+        let both = LayerState { interact_menu: true, settings_page: true, ..Default::default() };
+        let poll = poll_gamepad(&port, &both, &km, 52_100, false, true, 14);
+        assert!(poll.interact_vks.contains(&vk("A")));
+        assert!(poll.interact_vks.contains(&vk("DPAD_DOWN")));
+        assert!(poll.settings_vks.is_empty(), "nav edge goes to exactly one layer");
+        assert!(poll.down_edges.is_empty());
+    }
+
+    #[test]
+    fn l1_menu_navigates_and_closes_with_pad_edges() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        close_interaction_menu();
+        let km = KeyMap::default();
+        let st = open_interaction_menu(
+            true,
+            PartnerCharacter::Jason,
+            "Chop",
+            "uid-7",
+            PetAvatarSource::Native,
+            Anchor { x: 0.5, y: 0.4, visible: true },
+        )
+        .expect("active pet assembles L1");
+        let rows = st.pet_rows.len();
+        assert!(rows > 0);
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        interact_menu_key(&mut rt, VK_PAD_DDOWN, &km);
+        assert_eq!(rt.cursor, 1 % rows);
+        interact_menu_key(&mut rt, VK_PAD_DUP, &km);
+        assert_eq!(rt.cursor, 0);
+        // B (pad back) closes L1.
+        interact_menu_key(&mut rt, VK_PAD_B, &km);
+        assert!(!rt.interaction_open);
+        drop(rt);
+        // Pad MenuToggle also closes L1 (same routing as the keyboard MenuToggle key).
+        let _ = open_interaction_menu(
+            true,
+            PartnerCharacter::Jason,
+            "Chop",
+            "uid-7",
+            PetAvatarSource::Native,
+            Anchor { x: 0.5, y: 0.4, visible: true },
+        )
+        .unwrap();
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        let lb = km.pad(Action::MenuToggle).unwrap();
+        interact_menu_key(&mut rt, lb, &km);
+        assert!(!rt.interaction_open);
+        assert_eq!(rt.interaction_state, None);
     }
 }

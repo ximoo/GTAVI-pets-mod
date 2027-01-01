@@ -3,9 +3,20 @@
 //! VISE C ABI has no gamepad callback. This adapter resolves every declared `PAD::*` native
 //! through the build-time generated `pets_abi::natives` symbol table and invokes it only from
 //! the script tick through `vise_host_api_v1::invoke_native` (never from `on_key`,
-//! `register_hud` or `DllMain`). Candidate argument slots and control action hashes are
-//! declared in `config/gamepad.json`; until `signature_confirmed` and
-//! `control_hashes_confirmed` are calibrated, every query returns `None` and no native runs.
+//! `register_hud` or `DllMain`).
+//!
+//! Confirmed argument layouts (1.0.2.1, `VISE docs/re-shards/hud-ui-camera-1.0.2.1.md:244-263`):
+//! control queries take `(int pad/group, uint controlHash)` — the control group/index is the
+//! FIRST cell (0, verified in-game by `leonida-map-tracker/native-overlay/src/pad_menu.h:209`
+//! and `vise-menu/src/trainer.cpp:2509`) and the control action hash is the second
+//! (`GET_CONTROL_NORMAL int,u32->f32`, `IS_CONTROL_PRESSED int,u32->b`).
+//!
+//! Two declared natives are deliberately not invoked:
+//! - `PAD::IS_USING_KEYBOARD_AND_MOUSE` is a constant-0 stub in 1.0.2.1 (same re-shard
+//!   `:32,263`), so the active device is derived from input activity instead (`features/gamepad`);
+//! - `HUD::_UI_PROMPT_SET_CONTROL_ACTION(int promptHandle, uint controlHash)` needs a prompt
+//!   handle created by the prompt register path, which the adapter does not own; calling it
+//!   with a control hash as handle would be an ungrounded call.
 
 use super::*;
 
@@ -125,37 +136,32 @@ impl GamepadAdapter {
         (self.invoke)(hash, &cells)
     }
 
-    fn control_cells(&self, button: &str) -> Option<Vec<u64>> {
+    fn control_hashes(&self, button: &str) -> Option<&[u32]> {
         if !self.cfg.control_hashes_confirmed {
             return None;
         }
         let def = self.cfg.button(button)?;
-        Some(vec![def.control_hash as u64, self.cfg.pad_index])
-    }
-
-    fn axis_cells(&self, axis: &str) -> Option<Vec<u64>> {
-        if !self.cfg.control_hashes_confirmed {
-            return None;
-        }
-        let hash = *self.cfg.axis_hashes.get(axis)?;
-        Some(vec![hash as u64, self.cfg.pad_index])
+        (!def.control_hashes.is_empty()).then_some(def.control_hashes.as_slice())
     }
 
     /// Declarative call plan for diagnostics and T18 calibration; no native is invoked here.
     pub fn declared_plan(&self) -> Vec<GamepadCallPlan> {
+        let sample = self
+            .cfg
+            .buttons
+            .iter()
+            .find(|b| !b.control_hashes.is_empty())
+            .and_then(|b| b.control_hashes.first().copied());
         self.cfg
             .native_calls
             .iter()
             .filter_map(|symbol| {
                 let hash = resolve_gamepad_native(symbol)?;
-                let cells = if self.cfg.control_hashes_confirmed {
-                    self.cfg
-                        .buttons
-                        .first()
-                        .map(|b| vec![b.control_hash as u64, self.cfg.pad_index])
-                        .unwrap_or_else(|| vec![self.cfg.pad_index])
-                } else {
-                    vec![self.cfg.pad_index]
+                let cells = match sample {
+                    Some(control) if self.cfg.control_hashes_confirmed => {
+                        vec![self.cfg.pad_index, control as u64]
+                    }
+                    _ => vec![self.cfg.pad_index],
                 };
                 Some(GamepadCallPlan { symbol: symbol.clone(), hash, cells })
             })
@@ -164,29 +170,44 @@ impl GamepadAdapter {
 }
 
 impl GamepadPort for GamepadAdapter {
+    /// `PAD::IS_USING_KEYBOARD_AND_MOUSE` is a constant-0 stub in 1.0.2.1, so it is not called and
+    /// the poller derives the device from input activity instead.
     fn using_keyboard_and_mouse(&self) -> Option<bool> {
-        let result = self.call(&self.cfg.device_native, vec![self.cfg.pad_index])?;
-        Some(result.bool(0))
+        None
     }
 
     fn control(&self, button: &str, query: GamepadQuery) -> Option<bool> {
+        if !self.cfg.signature_confirmed {
+            return None;
+        }
         let symbol = self.cfg.query_native(query)?;
-        let cells = self.control_cells(button)?;
-        let result = self.call(symbol, cells)?;
-        Some(result.bool(0))
+        let hashes = self.control_hashes(button)?;
+        let mut answered = false;
+        for &control in hashes {
+            let cells = vec![self.cfg.pad_index, control as u64];
+            if let Some(result) = self.call(symbol, cells) {
+                answered = true;
+                if result.bool(0) {
+                    return Some(true);
+                }
+            }
+        }
+        answered.then_some(false)
     }
 
     fn axis(&self, axis: &str) -> Option<f32> {
         let symbol = self.cfg.query_native(GamepadQuery::Normal)?;
-        let cells = self.axis_cells(axis)?;
-        let result = self.call(symbol, cells)?;
+        let control = *self.cfg.axis_hashes.get(axis)?;
+        if control == 0 {
+            return None;
+        }
+        let result = self.call(symbol, vec![self.cfg.pad_index, control as u64])?;
         Some(result.f32(0))
     }
 
-    fn set_prompt_action(&self, button: &str, _action_key: &str) -> bool {
-        let Some(cells) = self.control_cells(button) else { return false };
-        let Some(result) = self.call(&self.cfg.prompt_native, cells) else { return false };
-        result.bool(0)
+    /// No prompt handle is owned by the adapter, so the prompt control action is never set.
+    fn set_prompt_action(&self, _button: &str, _action_key: &str) -> bool {
+        false
     }
 }
 
@@ -214,12 +235,16 @@ mod tests {
     use super::*;
     use pets_core::api::legacy::gamepad::EMBEDDED_GAMEPAD_JSON;
 
-    fn confirmed_cfg() -> GamepadConfig {
+    /// Embedded config with both confirmation flags forced off (the pre-calibration state).
+    fn unconfirmed_cfg() -> GamepadConfig {
         let raw = EMBEDDED_GAMEPAD_JSON
-            .replace("\"signature_confirmed\": false", "\"signature_confirmed\": true")
-            .replace("\"control_hashes_confirmed\": false", "\"control_hashes_confirmed\": true")
-            .replace("\"control_hash\": 0", "\"control_hash\": 99");
-        GamepadConfig::parse(&raw).expect("confirmed test config must parse")
+            .replace("\"signature_confirmed\": true", "\"signature_confirmed\": false")
+            .replace("\"control_hashes_confirmed\": true", "\"control_hashes_confirmed\": false");
+        GamepadConfig::parse(&raw).expect("unconfirmed test config must parse")
+    }
+
+    fn confirmed_cfg() -> GamepadConfig {
+        GamepadConfig::embedded()
     }
 
     #[test]
@@ -251,59 +276,123 @@ mod tests {
     #[test]
     fn declared_plan_uses_authoritative_hashes_without_invoking() {
         let adapter = GamepadAdapter::embedded();
-        assert!(!adapter.ready());
+        assert!(adapter.ready());
         let plan = adapter.declared_plan();
         assert_eq!(plan.len(), GamepadConfig::embedded().native_calls.len());
         assert!(plan.iter().all(|c| resolve_gamepad_native(&c.symbol) == Some(c.hash)));
+        // Control queries are planned as [pad index, control hash], never the reverse.
+        let pressed = plan
+            .iter()
+            .find(|c| c.symbol == "PAD::IS_CONTROL_PRESSED")
+            .expect("pressed plan entry");
+        let cfg = GamepadConfig::embedded();
+        assert_eq!(pressed.cells, vec![cfg.pad_index, cfg.button("A").unwrap().control_hashes[0] as u64]);
     }
 
     std::thread_local! {
         static RECORD: std::cell::RefCell<Vec<(u64, Vec<u64>)>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        static PRESSED: std::cell::RefCell<Vec<u32>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static AXIS_VALUE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     }
 
+    /// Records every invoked native and answers like the game on 1.0.2.1:
+    /// control queries read the control group first and the control hash second.
     fn record(hash: u64, args: &[u64]) -> Option<NativeResult> {
         RECORD.with(|r| r.borrow_mut().push((hash, args.to_vec())));
-        Some(NativeResult::from_vise_returns(&[1, 0, 0, 0]))
+        let control = args.get(1).copied().unwrap_or(0) as u32;
+        let value: u64 = match hash {
+            pets_abi::natives::PAD::IS_CONTROL_PRESSED
+            | pets_abi::natives::PAD::IS_CONTROL_JUST_PRESSED
+            | pets_abi::natives::PAD::IS_CONTROL_JUST_RELEASED
+            | pets_abi::natives::PAD::IS_CONTROL_RELEASED => {
+                PRESSED.with(|p| p.borrow().contains(&control)) as u64
+            }
+            pets_abi::natives::PAD::GET_CONTROL_NORMAL => AXIS_VALUE.with(|v| v.get()).to_bits() as u64,
+            _ => 0,
+        };
+        Some(NativeResult::from_vise_returns(&[value, 0, 0, 0]))
     }
 
     fn take_calls() -> Vec<(u64, Vec<u64>)> {
         RECORD.with(|r| std::mem::take(&mut *r.borrow_mut()))
     }
 
+    fn press_only(controls: &[u32]) {
+        PRESSED.with(|p| *p.borrow_mut() = controls.to_vec());
+    }
+
     #[test]
-    fn unconfirmed_signature_invokes_no_native() {
+    fn unconfirmed_flags_invoke_no_native() {
         take_calls();
-        let adapter = GamepadAdapter::with_config(GamepadConfig::embedded(), record);
+        press_only(&[]);
+        let adapter = GamepadAdapter::with_config(unconfirmed_cfg(), record);
         assert!(!adapter.ready());
         assert_eq!(GamepadPort::using_keyboard_and_mouse(&adapter), None);
-        assert_eq!(GamepadPort::control(&adapter, "A", GamepadQuery::JustPressed), None);
+        assert_eq!(GamepadPort::control(&adapter, "A", GamepadQuery::Pressed), None);
         assert_eq!(GamepadPort::axis(&adapter, "LX"), None);
         assert!(!GamepadPort::set_prompt_action(&adapter, "A", "confirm"));
         assert!(take_calls().is_empty());
     }
 
     #[test]
-    fn confirmed_signature_invokes_named_natives_with_declared_cells() {
+    fn confirmed_flags_poll_pad_index_then_control_hash() {
         take_calls();
+        press_only(&[]);
+        AXIS_VALUE.with(|v| v.set(1.0));
         let adapter = GamepadAdapter::with_config(confirmed_cfg(), record);
+        let cfg = GamepadConfig::embedded();
         assert!(adapter.ready());
-        assert_eq!(GamepadPort::using_keyboard_and_mouse(&adapter), Some(true));
-        assert_eq!(GamepadPort::control(&adapter, "A", GamepadQuery::JustPressed), Some(true));
-        assert_eq!(GamepadPort::axis(&adapter, "LX"), Some(f32::from_bits(1)));
-        assert!(GamepadPort::set_prompt_action(&adapter, "A", "confirm"));
+        // Device native is a constant-0 stub on 1.0.2.1: never called, so no device answer.
+        assert_eq!(GamepadPort::using_keyboard_and_mouse(&adapter), None);
+        assert_eq!(GamepadPort::control(&adapter, "A", GamepadQuery::Pressed), Some(false));
+        let a_hashes = cfg.button("A").unwrap().control_hashes.clone();
+        assert_eq!(a_hashes.len(), 3);
         let calls = take_calls();
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[0].0, pets_abi::natives::PAD::IS_USING_KEYBOARD_AND_MOUSE);
-        assert_eq!(calls[1].0, pets_abi::natives::PAD::IS_CONTROL_JUST_PRESSED);
-        assert_eq!(calls[1].1, vec![99, 0]);
-        assert_eq!(calls[2].0, pets_abi::natives::PAD::GET_CONTROL_NORMAL);
-        assert_eq!(calls[3].0, pets_abi::natives::HUD::_UI_PROMPT_SET_CONTROL_ACTION);
+        assert_eq!(calls.len(), a_hashes.len(), "every family hash is tried in order");
+        for (i, (native, cells)) in calls.iter().enumerate() {
+            assert_eq!(*native, pets_abi::natives::PAD::IS_CONTROL_PRESSED);
+            assert_eq!(*cells, vec![cfg.pad_index, a_hashes[i] as u64], "cells are [pad index, control hash]");
+        }
+        // Axis: GET_CONTROL_NORMAL(pad index, control hash of INPUT_MOVE_LR).
+        assert_eq!(GamepadPort::axis(&adapter, "LX"), Some(1.0));
+        let calls = take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, pets_abi::natives::PAD::GET_CONTROL_NORMAL);
+        assert_eq!(calls[0].1, vec![cfg.pad_index, 0x4D8F_B4C1]);
+        // LT/RT have no confirmed control hash and half-axes are never queried.
+        assert_eq!(GamepadPort::control(&adapter, "LT", GamepadQuery::Pressed), None);
+        assert_eq!(GamepadPort::axis(&adapter, "LT"), None);
+        assert!(!GamepadPort::set_prompt_action(&adapter, "A", "confirm"));
+        assert!(take_calls().is_empty(), "no ungrounded prompt or LT/RT native call");
+    }
+
+    #[test]
+    fn control_accepts_any_control_family_and_short_circuits() {
+        take_calls();
+        // A pressed through the frontend family (INPUT_FRONTEND_ACCEPT, the last of the three).
+        press_only(&[0xC7B5_340A]);
+        let adapter = GamepadAdapter::with_config(confirmed_cfg(), record);
+        assert_eq!(GamepadPort::control(&adapter, "A", GamepadQuery::Pressed), Some(true));
+        let calls = take_calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1[1], 0x43DB_F61F);
+        assert_eq!(calls[2].1[1], 0xC7B5_340A);
+        // An earlier family hit stops the chain.
+        press_only(&[0x43DB_F61F, 0xC7B5_340A]);
+        assert_eq!(GamepadPort::control(&adapter, "A", GamepadQuery::Pressed), Some(true));
+        assert_eq!(take_calls().len(), 1);
+        // Back through the script-pad family (INPUT_SCRIPT_RRIGHT).
+        press_only(&[0x22A3_B800]);
+        assert_eq!(GamepadPort::control(&adapter, "B", GamepadQuery::Pressed), Some(true));
+        assert_eq!(take_calls().len(), 2);
     }
 
     #[test]
     fn unknown_button_and_symbol_are_rejected() {
         take_calls();
+        press_only(&[]);
         let adapter = GamepadAdapter::with_config(confirmed_cfg(), record);
         assert_eq!(GamepadPort::control(&adapter, "NO_SUCH", GamepadQuery::Pressed), None);
         assert_eq!(GamepadPort::axis(&adapter, "NO_SUCH"), None);

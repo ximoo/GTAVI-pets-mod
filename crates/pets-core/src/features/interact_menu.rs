@@ -107,6 +107,10 @@ pub struct InteractMenuLayout {
     pub row_label_keys: Vec<(String, String)>,
     pub partner_hashes: Vec<(u32, PartnerCharacter)>,
     pub auto_open: bool,
+    /// Dual-protagonist native probe switch (`PLAYER::_GET_PARTNER_PED` etc.). Its argument
+    /// grid is uncalibrated on real hardware, so it defaults to `false` (zero native calls,
+    /// single-protagonist deterministic anchor) and must not be enabled before T10/T13.
+    pub native_probe: bool,
     pub native_context_probe: bool,
     pub native_context_key: u32,
     pub avatar: AvatarLayout,
@@ -190,6 +194,7 @@ impl InteractMenuLayout {
             row_label_keys: parse_key_map(menu, "row_label_keys")?,
             partner_hashes,
             auto_open: menu.boolean("auto_open").unwrap_or(false),
+            native_probe: menu.boolean("native_probe").unwrap_or(false),
             native_context_probe: native.boolean("probe").unwrap_or(false),
             native_context_key: get_num(native, "context_key")? as u32,
             avatar: AvatarLayout {
@@ -527,6 +532,44 @@ mod tests {
         assert!(!l.native_context_probe);
         assert_eq!(printable_vk_char(l, b'M' as u32), Some('M'));
         assert_eq!(printable_vk_char(l, 0x0D), None);
+    }
+
+    #[test]
+    fn native_probe_defaults_to_false_in_declarative_layout() {
+        let l = layout();
+        assert!(!l.native_probe, "uncalibrated dual-protagonist natives must stay off by default");
+        assert!(!InteractMenuLayout::parse(EMBEDDED_UI_LAYOUT_JSON).unwrap().native_probe);
+        let enabled = EMBEDDED_UI_LAYOUT_JSON.replacen("\"native_probe\": false", "\"native_probe\": true", 1);
+        assert_ne!(enabled, EMBEDDED_UI_LAYOUT_JSON, "manifest must declare native_probe");
+        assert!(InteractMenuLayout::parse(&enabled).unwrap().native_probe);
+        let absent = EMBEDDED_UI_LAYOUT_JSON.replacen("\"native_probe\": false,", "", 1);
+        assert_ne!(absent, EMBEDDED_UI_LAYOUT_JSON);
+        assert!(!InteractMenuLayout::parse(&absent).unwrap().native_probe, "absent key defaults to false");
+    }
+
+    #[test]
+    fn single_protagonist_fallback_still_assembles_full_pet_menu() {
+        use crate::menu::{assemble_interaction_menu, PetAvatarSource};
+        let l = layout();
+        let anchor = Anchor { x: l.panel.default_anchor_x, y: l.panel.default_anchor_y, visible: false };
+        let st = assemble_interaction_menu(
+            false,
+            PartnerCharacter::None,
+            "Chop",
+            "uid-fallback",
+            PetAvatarSource::Procedural,
+            anchor,
+        )
+        .expect("pet menu must open without partner");
+        assert!(!st.partner_present);
+        assert_eq!(st.partner_character, PartnerCharacter::None);
+        assert!(st.pet_avatar.is_some());
+        assert_eq!(st.pet_rows.len(), INTERACTION_PET_ROWS.len());
+        assert!(st.pet_rows.iter().all(|r| !r.nested_under_partner));
+        assert_eq!(st.anchor, anchor);
+        let panel = panel_rect(l, st.anchor, st.partner_present);
+        assert!(partner_header_rect(l, panel, st.partner_present).is_none());
+        assert!(option_row_rect(l, panel, st.partner_present, st.pet_rows.len() - 1).is_some());
     }
 
     #[test]

@@ -162,6 +162,7 @@
       "jason": "072B3FF4"
     },
     "auto_open": false,
+    "native_probe": false,
     "native_context": {
       "probe": false,
       "context_key": "77"

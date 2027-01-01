@@ -10,6 +10,7 @@
 
 use pets_abi::limits::KEY_EVENT_QUEUE_MAX;
 
+use crate::features::gamepad::{GamepadConfig, NavAction};
 use crate::log;
 
 /// A press waits this long for the script tick; older ones are dropped.
@@ -31,10 +32,21 @@ pub const VK_E: i32 = 0x45; // hold to bond / revive
 pub const VK_PAD_X: i32 = 0xC5; // gamepad X maps to the same hold as E
 pub const VK_PAD_A: i32 = 0xC3; // gamepad confirm
 pub const VK_PAD_B: i32 = 0xC4; // gamepad back
+pub const VK_PAD_Y: i32 = 0xC6; // gamepad Y
+pub const VK_PAD_LB: i32 = 0xC7;
+pub const VK_PAD_RB: i32 = 0xC8;
+pub const VK_PAD_LT: i32 = 0xC9;
+pub const VK_PAD_RT: i32 = 0xCA;
 pub const VK_PAD_DUP: i32 = 0xCB;
 pub const VK_PAD_DDOWN: i32 = 0xCC;
 pub const VK_PAD_DLEFT: i32 = 0xCD;
 pub const VK_PAD_DRIGHT: i32 = 0xCE;
+
+/// Every gamepad pseudo-VK declared in `config/gamepad.json` (`pad_vk`).
+pub const PAD_VKS: &[i32] = &[
+    VK_PAD_A, VK_PAD_B, VK_PAD_X, VK_PAD_Y, VK_PAD_LB, VK_PAD_RB, VK_PAD_LT, VK_PAD_RT,
+    VK_PAD_DUP, VK_PAD_DDOWN, VK_PAD_DLEFT, VK_PAD_DRIGHT,
+];
 pub const VK_OEM_3: i32 = 0xC0; // backtick
 pub const VK_V: i32 = 0x56; // the game's show-HUD key (read by hud_vis.cpp)
 pub const VK_XBUTTON1: i32 = 0x05; // Mouse4
@@ -344,19 +356,96 @@ pub struct KeyMap {
 
 impl Default for KeyMap {
     fn default() -> Self {
-        let mut bindings = [None; 27];
-        for (action, vk, pad) in DEFAULT_BINDINGS {
-            bindings[action as usize] = if vk == 0 {
-                None
-            } else {
-                Some(KeyBinding::new(vk, pad))
-            };
-        }
-        Self { bindings, reserved: DEFAULT_RESERVED_VKS.to_vec(), legacy_f6: false }
+        Self::with_gamepad(&GamepadConfig::embedded())
     }
 }
 
 impl KeyMap {
+    /// Build the runtime map from the keyboard defaults plus the gamepad defaults declared in
+    /// `config/gamepad.json`. The `pad` field of [`KeyBinding`] is the single gamepad truth:
+    /// defaults are materialized here, rebinds go through [`Self::rebind_pad`].
+    pub fn with_gamepad(cfg: &GamepadConfig) -> Self {
+        let mut bindings = [None; 27];
+        for (action, vk, _pad) in DEFAULT_BINDINGS {
+            bindings[action as usize] = if vk == 0 {
+                None
+            } else {
+                Some(KeyBinding::new(vk, 0))
+            };
+        }
+        let mut km = Self { bindings, reserved: DEFAULT_RESERVED_VKS.to_vec(), legacy_f6: false };
+        km.apply_gamepad_defaults(cfg);
+        km
+    }
+
+    /// Single data-driven gamepad default algorithm:
+    /// 1. coexist actions share `PadX`;
+    /// 2. explicit `default_bindings` in `config/gamepad.json` (e.g. `menu_toggle` -> `LB`);
+    /// 3. remaining L0 non-coexist actions take the first still-free hashed, non-navigation
+    ///    button (never `PadX`) in config order.
+    fn apply_gamepad_defaults(&mut self, cfg: &GamepadConfig) {
+        let free: Vec<i32> = cfg
+            .buttons
+            .iter()
+            .filter(|b| {
+                NavAction::from_nav(&b.nav).is_none()
+                    && b.pad_vk != VK_PAD_X
+                    && !b.control_hashes.is_empty()
+            })
+            .map(|b| b.pad_vk)
+            .collect();
+        let mut used: Vec<i32> = Vec::new();
+        for &action in &Action::ALL {
+            let pad = if action.is_coexist() { VK_PAD_X } else { 0 };
+            if let Some(b) = self.bindings[action as usize].as_mut() {
+                b.pad = pad;
+            }
+            if pad != 0 && !used.contains(&pad) {
+                used.push(pad);
+            }
+        }
+        for (action_name, button) in &cfg.default_bindings {
+            let (Some(action), Some(def)) = (Action::from_name(action_name), cfg.button(button))
+            else {
+                continue;
+            };
+            if self.bindings[action as usize].is_none()
+                || used.contains(&def.pad_vk)
+                || NAV_VKS.contains(&def.pad_vk)
+            {
+                continue;
+            }
+            if let Some(b) = self.bindings[action as usize].as_mut() {
+                b.pad = def.pad_vk;
+            }
+            used.push(def.pad_vk);
+        }
+        let mut next = 0usize;
+        for &action in &Action::ALL {
+            if !action.is_l0() || action.is_coexist() {
+                continue;
+            }
+            let Some(b) = self.bindings[action as usize].as_mut() else { continue };
+            if b.pad != 0 {
+                continue;
+            }
+            while next < free.len() && used.contains(&free[next]) {
+                next += 1;
+            }
+            if next >= free.len() {
+                break;
+            }
+            b.pad = free[next];
+            used.push(free[next]);
+            next += 1;
+        }
+    }
+
+    /// Gamepad button currently bound to `action`, if any.
+    pub fn pad(&self, action: Action) -> Option<i32> {
+        self.binding(action).map(|b| b.pad).filter(|p| *p != 0)
+    }
+
     pub fn binding(&self, action: Action) -> Option<KeyBinding> {
         self.bindings[action as usize]
     }
@@ -438,8 +527,47 @@ impl KeyMap {
             }
         }
         let default_vk = self.binding(action).map(|b| b.default_vk).unwrap_or(vk);
-        let pad = if COEXIST_VKS.contains(&vk) { VK_PAD_X } else { 0 };
+        // The gamepad half is rebound separately (`rebind_pad`): a keyboard rebind keeps it.
+        let mut pad = self.binding(action).map(|b| b.pad).unwrap_or(0);
+        if pad == 0 && COEXIST_VKS.contains(&vk) {
+            pad = VK_PAD_X;
+        }
         self.bindings[action as usize] = Some(KeyBinding { vk, pad, default_vk });
+        Ok(())
+    }
+
+    /// First action whose gamepad button is `pad`, if any.
+    pub fn action_for_pad(&self, pad: i32) -> Option<Action> {
+        if pad == 0 {
+            return None;
+        }
+        Action::ALL.iter().copied().find(|a| self.binding(*a).is_some_and(|b| b.pad == pad))
+    }
+
+    /// Rebind only the gamepad button of `action`; its keyboard VK is untouched. `0` unbinds.
+    /// Reserved navigation buttons (`PadA`/`PadB`/D-Pad), `PadX` outside the coexist actions and
+    /// a button already owned by another action are rejected (`DESIGN-COMPANION §3.7`).
+    pub fn rebind_pad(&mut self, action: Action, pad: i32) -> Result<(), RebindError> {
+        if pad != 0 && !PAD_VKS.contains(&pad) {
+            return Err(RebindError::Invalid);
+        }
+        if pad != 0 {
+            let coexist_pad = pad == VK_PAD_X;
+            if (NAV_VKS.contains(&pad) || self.reserved.contains(&pad))
+                && !(coexist_pad && action.is_coexist())
+            {
+                return Err(RebindError::Reserved);
+            }
+            if let Some(other) = self.action_for_pad(pad) {
+                if other != action && !(action.is_coexist() && other.is_coexist() && coexist_pad) {
+                    return Err(RebindError::Conflict(other));
+                }
+            }
+        }
+        let Some(binding) = self.bindings[action as usize] else {
+            return Err(RebindError::Invalid);
+        };
+        self.bindings[action as usize] = Some(KeyBinding { pad, ..binding });
         Ok(())
     }
 
@@ -449,9 +577,12 @@ impl KeyMap {
     }
 
     /// Explicit one-key restore of the 0.1.0 F6 panel binding (opt-in past F6 reservation).
+    /// Keeps the action's gamepad half untouched.
     pub fn restore_legacy_f6(&mut self) {
         self.legacy_f6 = true;
-        self.bindings[Action::MenuToggle as usize] = Some(KeyBinding::new(VK_F6, 0));
+        let pad = self.bindings[Action::MenuToggle as usize].map(|b| b.pad).unwrap_or(0);
+        self.bindings[Action::MenuToggle as usize] =
+            Some(KeyBinding { vk: VK_F6, pad, default_vk: VK_F6 });
     }
 
     /// Load `[keys]` pairs (`action=vk[,pad]`, `reserved=...`, `legacy_f6=1`). Invalid entries
@@ -484,7 +615,8 @@ impl KeyMap {
                 continue;
             }
             let Some(action) = Action::from_name(key) else { continue };
-            let Some(vk) = val.split(',').next().and_then(|s| s.trim().parse::<i32>().ok()) else {
+            let mut parts = val.split(',');
+            let Some(vk) = parts.next().and_then(|s| s.trim().parse::<i32>().ok()) else {
                 continue;
             };
             if let Err(e) = self.rebind(action, vk) {
@@ -494,6 +626,17 @@ impl KeyMap {
                     vk,
                     e.as_str()
                 ));
+            }
+            // Optional gamepad half of a `[keys]` row: `action=vk,pad`.
+            if let Some(pad) = parts.next().and_then(|s| s.trim().parse::<i32>().ok()) {
+                if let Err(e) = self.rebind_pad(action, pad) {
+                    log(&format!(
+                        "keymap: rejected pad action={} pad={} reason={}",
+                        action.as_str(),
+                        pad,
+                        e.as_str()
+                    ));
+                }
             }
         }
         self
@@ -521,6 +664,7 @@ impl KeyMap {
     /// no extra top-level properties; no VFS). `default_vk`/`default_pad` are the declared
     /// defaults from [`DEFAULT_BINDINGS`], while [`Self::to_ini_lines`] carries current bindings.
     pub fn to_json(&self) -> String {
+        let defaults = KeyMap::default();
         let mut out = String::from("{\"schema_version\":1,\"reserved\":{\"absolute_vk\":[");
         for (i, vk) in self.reserved.iter().enumerate() {
             if i > 0 {
@@ -536,7 +680,7 @@ impl KeyMap {
             out.push_str(&vk.to_string());
         }
         out.push_str("]},\"actions\":[");
-        for (i, &(action, default_vk, default_pad)) in DEFAULT_BINDINGS.iter().enumerate() {
+        for (i, &(action, default_vk, _)) in DEFAULT_BINDINGS.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -547,7 +691,7 @@ impl KeyMap {
                 "{{\"action\":\"{}\",\"default_vk\":{},\"default_pad\":{},\"coexist\":{}}}",
                 action.as_str(),
                 default_vk,
-                default_pad,
+                defaults.pad(action).unwrap_or(0),
                 action.is_coexist()
             ));
         }
@@ -797,12 +941,17 @@ impl Input {
         at != 0 && now_ms.wrapping_sub(at) < K_PRESS_LIVES_MS
     }
 
-    /// Consume the edge for one `Action`.
+    /// Consume the edge for one `Action`: the keyboard VK and the gamepad pseudo-VK of the
+    /// same binding are both sampled by [`Input::poll`]; consuming both on one call means one
+    /// physical press fires exactly once and never leaves a stale edge for the next tick.
+    /// Navigation buttons (`PadA`/`PadB`/D-Pad) are reserved and never drive an L0 action.
     pub fn take_action(&mut self, action: Action, now_ms: u64) -> bool {
-        match self.keymap.vk(action) {
-            Some(vk) => self.take(vk, now_ms),
-            None => false,
-        }
+        let Some(b) = self.keymap.binding(action) else {
+            return false;
+        };
+        let key = b.vk != 0 && self.take(b.vk, now_ms);
+        let pad = b.pad != 0 && !NAV_VKS.contains(&b.pad) && self.take(b.pad, now_ms);
+        key || pad
     }
 
     /// How long `vk` has been held at `now_ms`; 0 when it is up or unknown.
@@ -1737,5 +1886,159 @@ mod tests {
         rebound.rebind(Action::BondRevive, b'K' as i32).unwrap();
         assert_eq!(consume_layer(ev(b'K' as i32), &l0, &rebound), None);
         assert!(coexist_bound_vks(&rebound).contains(&(b'K' as i32)));
+    }
+
+    #[test]
+    fn keymap_defaults_carry_the_single_gamepad_table_from_config() {
+        let km = KeyMap::default();
+        // config/gamepad.json default_bindings: menu_toggle -> LB; remaining hashed non-nav
+        // buttons Y, RB go to the first L0 actions in Action order.
+        assert_eq!(km.pad(Action::MenuToggle), Some(VK_PAD_LB));
+        assert_eq!(km.pad(Action::SummonOrDismiss), Some(VK_PAD_Y));
+        assert_eq!(km.pad(Action::Follow), Some(VK_PAD_RB));
+        assert_eq!(km.pad(Action::Sit), None, "no hashed free button left");
+        assert_eq!(km.pad(Action::BondRevive), Some(VK_PAD_X));
+        assert_eq!(km.pad(Action::WildCalm), Some(VK_PAD_X));
+        assert_eq!(km.action_for_pad(VK_PAD_LB), Some(Action::MenuToggle));
+        assert_eq!(km.action_for_pad(VK_PAD_RB), Some(Action::Follow));
+        // Every bound pad VK is polled alongside the keyboard VKs.
+        let polled = km.polled_vks();
+        assert!(polled.contains(&VK_PAD_LB));
+        assert!(polled.contains(&VK_PAD_RB));
+        assert!(polled.contains(&VK_PAD_X));
+        // No default pad is ever a reserved navigation button.
+        for &action in &Action::ALL {
+            if let Some(pad) = km.pad(action) {
+                assert!(!NAV_VKS.contains(&pad), "action {} pad {}", action.as_str(), pad);
+            }
+        }
+        // rebind_pad still enforces the reserved/conflict rules on the unified map.
+        let mut km = km;
+        assert_eq!(km.rebind_pad(Action::Sit, VK_PAD_A), Err(RebindError::Reserved));
+        assert_eq!(km.rebind_pad(Action::Sit, VK_PAD_DUP), Err(RebindError::Reserved));
+        assert_eq!(km.rebind_pad(Action::Sit, VK_PAD_RB), Err(RebindError::Conflict(Action::Follow)));
+        assert_eq!(km.rebind_pad(Action::Sit, VK_PAD_X), Err(RebindError::Conflict(Action::BondRevive)));
+        assert_eq!(km.rebind_pad(Action::Sit, VK_PAD_LT), Ok(()));
+        assert_eq!(km.pad(Action::Sit), Some(VK_PAD_LT));
+    }
+
+    #[test]
+    fn keymap_parses_and_persists_the_gamepad_half_of_keys_rows() {
+        let mut km = KeyMap::default();
+        km.load_from_pairs([
+            (Action::Follow.as_str(), format!("{},{}", VK_NUMPAD1, VK_PAD_RT)),
+            (Action::Sit.as_str(), format!("{},{}", VK_NUMPAD2, VK_PAD_LT)),
+        ]);
+        assert_eq!(km.vk(Action::Follow), Some(VK_NUMPAD1));
+        assert_eq!(km.binding(Action::Follow).unwrap().pad, VK_PAD_RT);
+        assert_eq!(km.binding(Action::Sit).unwrap().pad, VK_PAD_LT);
+        // Written back with the pad half and reloaded identically.
+        let text = km.to_ini_lines();
+        assert!(text.contains(&format!("follow={},{}", VK_NUMPAD1, VK_PAD_RT)));
+        assert!(text.contains(&format!("sit={},{}", VK_NUMPAD2, VK_PAD_LT)));
+        let mut reloaded = KeyMap::default();
+        reloaded.load_from_pairs(
+            text.lines().skip(1).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        assert_eq!(reloaded.binding(Action::Follow).unwrap().pad, VK_PAD_RT);
+        assert_eq!(reloaded.binding(Action::Sit).unwrap().pad, VK_PAD_LT);
+        assert_eq!(reloaded.binding(Action::BondRevive).unwrap().pad, VK_PAD_X);
+        // The polled bindings include the pad half (K9Host pad bit follows it).
+        assert!(reloaded.polled_vks().contains(&VK_PAD_RT));
+    }
+
+    #[test]
+    fn keymap_pad_rebind_is_independent_validated_and_conflict_checked() {
+        let mut km = KeyMap::default();
+        assert_eq!(km.pad(Action::Follow), Some(VK_PAD_RB));
+        // Keyboard rebind keeps the gamepad half untouched.
+        km.rebind_pad(Action::Sit, VK_PAD_LT).unwrap();
+        km.rebind(Action::Follow, b'K' as i32).unwrap();
+        assert_eq!(km.vk(Action::Follow), Some(b'K' as i32));
+        assert_eq!(km.binding(Action::Follow).unwrap().pad, VK_PAD_RB);
+        assert_eq!(km.pad(Action::Sit), Some(VK_PAD_LT));
+        // Reserved navigation buttons and unknown codes are refused.
+        assert_eq!(km.rebind_pad(Action::Follow, VK_PAD_A), Err(RebindError::Reserved));
+        assert_eq!(km.rebind_pad(Action::Follow, VK_PAD_B), Err(RebindError::Reserved));
+        assert_eq!(km.rebind_pad(Action::Follow, VK_PAD_DUP), Err(RebindError::Reserved));
+        // PadX belongs to the coexist pair; another action may not take it.
+        assert_eq!(
+            km.rebind_pad(Action::Follow, VK_PAD_X),
+            Err(RebindError::Conflict(Action::BondRevive))
+        );
+        assert_eq!(km.rebind_pad(Action::Follow, 42), Err(RebindError::Invalid));
+        assert_eq!(km.rebind_pad(Action::SettingsInsert, VK_PAD_RT), Err(RebindError::Invalid));
+        // Conflict with another action's button; coexist actions may share PadX.
+        assert_eq!(
+            km.rebind_pad(Action::Come, VK_PAD_RB),
+            Err(RebindError::Conflict(Action::Follow))
+        );
+        assert_eq!(km.action_for_pad(VK_PAD_RB), Some(Action::Follow));
+        assert_eq!(km.rebind_pad(Action::BondRevive, VK_PAD_X), Ok(()));
+        assert_eq!(km.rebind_pad(Action::WildCalm, VK_PAD_X), Ok(()));
+        // 0 unbinds the pad half only; the keyboard VK stays.
+        assert_eq!(km.rebind_pad(Action::Sit, 0), Ok(()));
+        assert_eq!(km.binding(Action::Sit).unwrap().pad, 0);
+        assert_eq!(km.vk(Action::Sit), Some(VK_NUMPAD2));
+        // Pad bindings are polled and consumed like their keyboard half.
+        let pad_ev = KeyEvent { vk: VK_PAD_RB, down: true, repeat: false, mods: 0 };
+        assert_eq!(consume_layer(pad_ev, &LayerState::default(), &km), Some(ConsumeLayer::L0));
+    }
+
+    #[test]
+    fn pad_edge_drives_take_action_once_and_fires_the_host_callback() {
+        let mut input = Input::new();
+        let mut f = Fake::new();
+        let km = input.keymap().clone();
+        let pad = km.pad(Action::Follow).expect("Follow has a default pad");
+        assert_eq!(pad, VK_PAD_RB);
+        // A single pad press: poll records one edge, take_action consumes it exactly once.
+        f.down = vec![pad];
+        f.now = 1000;
+        let fg = f.foreground;
+        input.poll(1000, fg, &mut |v| f.down.contains(&v));
+        assert!(input.take_action(Action::Follow, 1000));
+        assert!(!input.take_action(Action::Follow, 1001), "edge fires once per press");
+        // Released: no new edge; held tick does not re-fire.
+        f.down.clear();
+        input.poll(1100, fg, &mut |v| f.down.contains(&v));
+        assert!(!input.take_action(Action::Follow, 1100));
+        // Full tick path: one press -> corresponding host callback once, not on hold, again after release.
+        let mut input = Input::new();
+        f.calls.clear();
+        f.down = vec![pad];
+        f.now = 2000;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["cmd_follow", "menu_tick"]);
+        f.calls.clear();
+        f.now = 2100;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["menu_tick"], "still held: no repeat");
+        f.calls.clear();
+        f.down.clear();
+        f.now = 2200;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["menu_tick"]);
+        // Release + fresh press fires again exactly once.
+        f.calls.clear();
+        f.down = vec![pad];
+        f.now = 2300;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["cmd_follow", "menu_tick"]);
+        // Navigation pad VKs never drive an action by themselves.
+        let mut input = Input::new();
+        let mut f = Fake::new();
+        f.down = vec![VK_PAD_DUP, VK_PAD_A, VK_PAD_B];
+        f.now = 3000;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["menu_tick"]);
+        // Keyboard path is unchanged: the keyboard VK still fires the same action.
+        let mut input = Input::new();
+        let kb = input.keymap().vk(Action::Sit).unwrap();
+        let mut f = Fake::new();
+        f.down = vec![kb];
+        f.now = 4000;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["cmd_sit", "menu_tick"]);
     }
 }

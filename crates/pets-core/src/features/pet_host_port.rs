@@ -74,6 +74,13 @@ pub trait Host {
     fn equipped_look(&mut self, _ped: Ped) -> u32 {
         0
     }
+    /// Outcome of an accepted `wear_look` request: `Some(true)` applied+saved, `Some(false)`
+    /// refused/timed out (the host logged `outfit: refused ... reason=...`), `None` in flight
+    /// or no request. Separates request acceptance from the real `§5.5` apply so `gets` is
+    /// never logged for a request that later fails.
+    fn look_wear_result(&mut self, _ped: Ped, _look: u32) -> Option<bool> {
+        None
+    }
 
     // --- natives (`cp_natives.h`) ---
     fn player_ped(&mut self) -> Ped {

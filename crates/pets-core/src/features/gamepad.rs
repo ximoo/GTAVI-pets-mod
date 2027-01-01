@@ -8,13 +8,38 @@
 //! L1/L2/3D-preview navigation, `E`/`PadX` coexist long-press timing and independent
 //! gamepad rebinding with conflict detection.
 //!
-//! Parameter slots and control action hashes are unconfirmed by the 1.0.2.1 profile;
-//! they stay declarative under `native_chain.signature_confirmed` /
-//! `native_chain.control_hashes_confirmed` until runtime calibration.
+//! Authoritative control action hashes (build 1.0.2.1; the game's control names are joaat32 of
+//! their `INPUT_*` names, `VISE scripts/lib/ui_kit_game.luau:18-30` and
+//! `leonida-map-tracker/native-overlay/src/pad_menu.h:149-158` `controlHash`):
+//! - buttons: the three control families VISE's own UI kit reads per pad button, in order
+//!   game menu / script pad / frontend (`scripts/lib/ui_kit_game.luau:18-34` `READ` + `RAW`;
+//!   `pad_menu.h:177-182` in-game-verified subsets `INPUT_SCRIPT_PAD_*`, `INPUT_FRONTEND_ACCEPT`,
+//!   `INPUT_FRONTEND_CANCEL`, `INPUT_SCRIPT_RDOWN`, `INPUT_SCRIPT_RRIGHT`):
+//!   A = INPUT_GAME_MENU_ACCEPT / INPUT_SCRIPT_RDOWN / INPUT_FRONTEND_ACCEPT,
+//!   B = INPUT_GAME_MENU_CANCEL / INPUT_SCRIPT_RRIGHT / INPUT_FRONTEND_CANCEL,
+//!   X = INPUT_GAME_MENU_OPTION / INPUT_SCRIPT_RLEFT / INPUT_FRONTEND_X,
+//!   Y = (game menu extra) / INPUT_SCRIPT_RUP / INPUT_FRONTEND_Y,
+//!   LB = INPUT_GAME_MENU_TAB_LEFT / INPUT_SCRIPT_LB / INPUT_FRONTEND_LB,
+//!   RB = INPUT_GAME_MENU_TAB_RIGHT / INPUT_SCRIPT_RB / INPUT_FRONTEND_RB,
+//!   DPAD_UP/DOWN/LEFT/RIGHT = INPUT_GAME_MENU_* / INPUT_SCRIPT_PAD_* / INPUT_FRONTEND_*.
+//!   LT / RT carry no locally verified gameplay control name and are never queried.
+//! - axes: LX/LY = INPUT_MOVE_LR / INPUT_MOVE_UD (joaat 0x4D8FB4C1 / 0xFDA83190, the game's
+//!   "move" controls, `ui_kit_game.luau:70-71`; names `vise-menu/src/trainer.cpp:422`),
+//!   RX/RY = INPUT_LOOK_LR / INPUT_LOOK_UD (`trainer.cpp:2506-2507`,
+//!   `leonida-map-tracker/native-overlay/src/leonida_main.cpp:702`). LT/RT axes: none.
+//!
+//! `PAD::IS_USING_KEYBOARD_AND_MOUSE` is a constant-0 stub in 1.0.2.1
+//! (`VISE docs/re-shards/hud-ui-camera-1.0.2.1.md:32,263`), so the active device is derived from
+//! observed input instead: a keyboard event notes the keyboard, pressed control actions note the
+//! gamepad; a keyboard event within `keyboard_attribution_ms` owns that tick's control reads.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
-use crate::input::{self, Action, ConsumeLayer, KeyEvent, KeyMap, LayerState, VK_PAD_X};
+use crate::input::{
+    self, Action, ConsumeLayer, KeyEvent, KeyMap, LayerState, RebindError, VK_PAD_DDOWN,
+    VK_PAD_DLEFT, VK_PAD_DRIGHT, VK_PAD_DUP, VK_PAD_X,
+};
 use crate::ports::GamepadQuery;
 use crate::ports_assets::{AssetError, Json};
 
@@ -23,12 +48,15 @@ pub const EMBEDDED_GAMEPAD_JSON: &str = include_str!("../../../../config/gamepad
 
 const MILLI_SCALE: f32 = 1000.0;
 
-/// One declared gamepad button: canonical name, pseudo-VK identity and declared control hash.
+/// One declared gamepad button: canonical name, pseudo-VK identity and declared control hashes.
+/// `control_hashes` holds the control action hashes polled for this button in order (any hit
+/// means pressed); it is empty when no authoritative name exists for the button.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ButtonDef {
     pub button: String,
     pub pad_vk: i32,
     pub control_hash: u32,
+    pub control_hashes: Vec<u32>,
     pub nav: String,
 }
 
@@ -47,9 +75,13 @@ pub struct GamepadConfig {
     pub sensitivity_milli: u64,
     pub max_axis_step_milli: u64,
     pub coexist_hold_ms: u64,
+    pub keyboard_attribution_ms: u64,
     pub signature_confirmed: bool,
     pub control_hashes_confirmed: bool,
     pub native_calls: Vec<String>,
+    /// Declared default gamepad bindings (`[keys]` pad half defaults): action name -> button
+    /// name from `buttons`. The single default table; [`KeyMap`] materializes it.
+    pub default_bindings: BTreeMap<String, String>,
 }
 
 impl GamepadConfig {
@@ -90,12 +122,25 @@ impl GamepadConfig {
             .iter()
             .map(|b| {
                 let control_hash = u64_field(b, "control_hash")?;
+                let control_hash = u32::try_from(control_hash)
+                    .map_err(|_| AssetError::SchemaMismatch)?;
+                let control_hashes = match b.array("control_hashes") {
+                    Some(list) => list
+                        .iter()
+                        .map(|item| {
+                            let n = item.as_i64().ok_or(AssetError::SchemaMismatch)?;
+                            u32::try_from(n).map_err(|_| AssetError::SchemaMismatch)
+                        })
+                        .collect::<Result<Vec<u32>, AssetError>>()?,
+                    None if control_hash != 0 => vec![control_hash],
+                    None => Vec::new(),
+                };
                 Ok(ButtonDef {
                     button: string_field(b, "button")?,
                     pad_vk: i32::try_from(u64_field(b, "pad_vk")?)
                         .map_err(|_| AssetError::SchemaMismatch)?,
-                    control_hash: u32::try_from(control_hash)
-                        .map_err(|_| AssetError::SchemaMismatch)?,
+                    control_hash,
+                    control_hashes,
                     nav: string_field(b, "nav")?,
                 })
             })
@@ -124,6 +169,22 @@ impl GamepadConfig {
             })
             .collect::<Result<BTreeMap<_, _>, AssetError>>()?;
 
+        let default_bindings = match root.get("default_bindings") {
+            Some(v) => v
+                .as_object()
+                .ok_or(AssetError::SchemaMismatch)?
+                .iter()
+                .map(|(action, button)| {
+                    let b = button
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or(AssetError::SchemaMismatch)?;
+                    Ok((action.clone(), b.to_string()))
+                })
+                .collect::<Result<BTreeMap<_, _>, AssetError>>()?,
+            None => BTreeMap::new(),
+        };
+
         let cfg = Self {
             schema_version: GAMEPAD_SCHEMA_VERSION,
             device_native: string_field(device, "using_keyboard_and_mouse_native")?,
@@ -139,6 +200,7 @@ impl GamepadConfig {
             sensitivity_milli: u64_field(poll, "sensitivity_milli")?,
             max_axis_step_milli: u64_field(poll, "max_axis_step_milli")?,
             coexist_hold_ms: u64_field(poll, "coexist_hold_ms")?,
+            keyboard_attribution_ms: u64_field(poll, "keyboard_attribution_ms")?,
             signature_confirmed: chain
                 .boolean("signature_confirmed")
                 .ok_or(AssetError::SchemaMismatch)?,
@@ -146,13 +208,19 @@ impl GamepadConfig {
                 .boolean("control_hashes_confirmed")
                 .ok_or(AssetError::SchemaMismatch)?,
             native_calls: str_array(chain, "calls")?,
+            default_bindings,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED_GAMEPAD_JSON).expect("embedded config/gamepad.json must be valid")
+        static EMBEDDED: OnceLock<GamepadConfig> = OnceLock::new();
+        EMBEDDED
+            .get_or_init(|| {
+                Self::parse(EMBEDDED_GAMEPAD_JSON).expect("embedded config/gamepad.json must be valid")
+            })
+            .clone()
     }
 
     pub fn validate(&self) -> Result<(), AssetError> {
@@ -183,15 +251,44 @@ impl GamepadConfig {
         }
         let mut names = std::collections::BTreeSet::new();
         let mut vks = std::collections::BTreeSet::new();
+        let mut hashed = 0usize;
         for b in &self.buttons {
             if !names.insert(b.button.as_str()) || !vks.insert(b.pad_vk) {
                 return Err(AssetError::SchemaMismatch);
             }
+            if b.control_hashes.iter().any(|h| *h == 0)
+                || (b.control_hash != 0 && !b.control_hashes.contains(&b.control_hash))
+            {
+                return Err(AssetError::SchemaMismatch);
+            }
+            if !b.control_hashes.is_empty() {
+                hashed += 1;
+            }
+        }
+        if hashed == 0 || self.keyboard_attribution_ms == 0 {
+            return Err(AssetError::SchemaMismatch);
         }
         if !self.native_calls.contains(&self.device_native)
             || !self.native_calls.contains(&self.prompt_native)
         {
             return Err(AssetError::SchemaMismatch);
+        }
+        let mut claimed = std::collections::BTreeSet::new();
+        for (action_name, button) in &self.default_bindings {
+            let Some(action) = Action::from_name(action_name) else {
+                return Err(AssetError::SchemaMismatch);
+            };
+            let Some(def) = self.button(button) else { return Err(AssetError::SchemaMismatch) };
+            // Default gamepad bindings: only L0 actions plus menu_toggle, only hashed
+            // non-navigation buttons, never the coexist PadX or a button claimed twice.
+            if !(action.is_l0() || action == Action::MenuToggle)
+                || NavAction::from_nav(&def.nav).is_some()
+                || def.control_hashes.is_empty()
+                || def.pad_vk == VK_PAD_X
+                || !claimed.insert(def.pad_vk)
+            {
+                return Err(AssetError::SchemaMismatch);
+            }
         }
         Ok(())
     }
@@ -340,6 +437,11 @@ pub struct GamepadState {
     pub preview_pitch: f32,
     pub clear_count: usize,
     pub last_clear_reason: String,
+    /// Timestamp of the last keyboard callback event; 0 = none seen yet.
+    pub last_keyboard_ms: u64,
+    /// Directional D-Pad pseudo-VK currently synthesized by the stick on the settings page
+    /// (`0` = centered); edge-detected so one push moves one row.
+    pub axis_nav_vk: i32,
 }
 
 impl Default for GamepadState {
@@ -354,11 +456,26 @@ impl Default for GamepadState {
             preview_pitch: 0.0,
             clear_count: 0,
             last_clear_reason: String::new(),
+            last_keyboard_ms: 0,
+            axis_nav_vk: 0,
         }
     }
 }
 
 impl GamepadState {
+    /// Note a VISE keyboard callback event so the gamepad poll attributes the tick to the keyboard.
+    pub fn note_keyboard(&mut self, now_ms: u64) {
+        self.last_keyboard_ms = now_ms;
+    }
+
+    /// True while a keyboard event arrived within `window_ms`; the game's control actions would
+    /// otherwise report the keyboard's own binding as a pad button press.
+    pub fn keyboard_recent(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.last_keyboard_ms != 0
+            && now_ms >= self.last_keyboard_ms
+            && now_ms - self.last_keyboard_ms <= window_ms
+    }
+
     pub fn set_device(&mut self, device: Device) -> Option<String> {
         if self.device == device {
             return None;
@@ -419,6 +536,7 @@ impl GamepadState {
         self.focus = 0;
         self.preview_yaw = 0.0;
         self.preview_pitch = 0.0;
+        self.axis_nav_vk = 0;
         self.clear_count += 1;
         self.last_clear_reason = reason.to_string();
         released
@@ -502,69 +620,40 @@ pub fn axis_delta(raw_x: f32, raw_y: f32, cfg: &GamepadConfig) -> (f32, f32) {
     (shape(raw_x), shape(raw_y))
 }
 
-/// Independent gamepad bindings (`[gamepad]` section), separate from keyboard `[keys]`.
+/// Thin view over the single runtime [`KeyMap`]'s gamepad half (`KeyBinding::pad`). There is
+/// no second defaults or rebind table: defaults come from
+/// [`KeyMap::with_gamepad`] (config/gamepad.json) and rebinds go through
+/// [`KeyMap::rebind_pad`], keeping reserved keys, conflicts and logging in one place.
 #[derive(Clone, Debug)]
 pub struct PadBindings {
-    pub map: BTreeMap<Action, i32>,
+    pub km: KeyMap,
 }
 
-/// Rebinding rejection reason on the gamepad side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PadRebindError {
-    Reserved,
-    Conflict(Action),
-    Invalid,
-}
-
-impl PadRebindError {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Reserved => "reserved",
-            Self::Conflict(_) => "conflict",
-            Self::Invalid => "invalid",
-        }
-    }
-}
+/// Rebinding rejection reason on the gamepad side (same rules as the keyboard half).
+pub type PadRebindError = RebindError;
 
 impl PadBindings {
-    /// Data-driven defaults: coexist actions inherit their `KeyMap` pad binding, while
-    /// other actions receive non-navigation buttons from `config/gamepad.json` in order.
+    /// Wrap an existing runtime keymap (pads already unified in its `pad` field).
+    pub fn from_keymap(km: KeyMap) -> Self {
+        Self { km }
+    }
+
+    /// Data-driven defaults materialized into a [`KeyMap`] from `config/gamepad.json`.
     pub fn default_with_config(cfg: &GamepadConfig) -> Self {
-        let km = KeyMap::default();
-        let mut map = BTreeMap::new();
-        let free: Vec<&ButtonDef> = cfg
-            .buttons
-            .iter()
-            .filter(|b| NavAction::from_nav(&b.nav).is_none() && b.pad_vk != VK_PAD_X)
-            .collect();
-        let mut next = 0usize;
-        for &action in &Action::ALL {
-            let pad = km
-                .binding(action)
-                .map(|b| b.pad)
-                .filter(|p| *p != 0 && cfg.is_pad_vk(*p))
-                .unwrap_or_else(|| {
-                    if action.is_l0() && !action.is_coexist() && next < free.len() {
-                        let vk = free[next].pad_vk;
-                        next += 1;
-                        vk
-                    } else {
-                        0
-                    }
-                });
-            if pad != 0 {
-                map.insert(action, pad);
-            }
-        }
-        Self { map }
+        Self { km: KeyMap::with_gamepad(cfg) }
     }
 
     pub fn resolve_action(&self, pad_vk: i32) -> Option<Action> {
-        Action::ALL.iter().copied().find(|&a| self.map.get(&a) == Some(&pad_vk))
+        self.action_for_pad(pad_vk)
+    }
+
+    /// First action whose gamepad button is `pad_vk` (delegates to the keymap truth).
+    pub fn action_for_pad(&self, pad_vk: i32) -> Option<Action> {
+        self.km.action_for_pad(pad_vk)
     }
 
     pub fn pad(&self, action: Action) -> Option<i32> {
-        self.map.get(&action).copied()
+        self.km.binding(action).map(|b| b.pad).filter(|p| *p != 0)
     }
 
     pub fn validate_rebind(
@@ -574,22 +663,12 @@ impl PadBindings {
         pad_vk: i32,
         cfg: &GamepadConfig,
     ) -> Result<(), PadRebindError> {
-        if !cfg.is_pad_vk(pad_vk) {
+        let _ = keymap;
+        if pad_vk != 0 && !cfg.is_pad_vk(pad_vk) {
             return Err(PadRebindError::Invalid);
         }
-        let is_coexist_key = pad_vk == VK_PAD_X;
-        if is_coexist_key && action.is_coexist() {
-            return Ok(());
-        }
-        if keymap.reserved().contains(&pad_vk) || input::NAV_VKS.contains(&pad_vk) {
-            return Err(PadRebindError::Reserved);
-        }
-        if let Some(other) = self.resolve_action(pad_vk) {
-            if other != action {
-                return Err(PadRebindError::Conflict(other));
-            }
-        }
-        Ok(())
+        let mut probe = self.km.clone();
+        probe.rebind_pad(action, pad_vk)
     }
 
     /// Rebind one action's gamepad button without altering its keyboard VK.
@@ -601,7 +680,7 @@ impl PadBindings {
         cfg: &GamepadConfig,
     ) -> Result<String, PadRebindError> {
         self.validate_rebind(keymap, action, pad_vk, cfg)?;
-        self.map.insert(action, pad_vk);
+        self.km.rebind_pad(action, pad_vk)?;
         Ok(rebind_log(action, keymap.vk(action).unwrap_or_default(), pad_vk))
     }
 
@@ -612,7 +691,7 @@ impl PadBindings {
     pub fn to_ini_lines(&self) -> String {
         let mut out = String::from("[gamepad]\n");
         for &action in &Action::ALL {
-            if let Some(pad) = self.map.get(&action) {
+            if let Some(pad) = self.pad(action) {
                 out.push_str(&format!("{}={}\n", action.as_str(), pad));
             }
         }
@@ -664,15 +743,29 @@ pub fn rebind_log(action: Action, vk: i32, pad: i32) -> String {
     format!("keymap: rebound action={} vk={} pad={}", action.as_str(), vk, pad)
 }
 
-/// Resolve one pad edge to its single consuming layer, using the independent pad bindings
-/// for L0 and the shared [`input::consume_layer`] priority for all higher layers.
+/// Stick direction -> the settings-page D-Pad pseudo-VK it drives; `None` inside the deadzone
+/// or when no axis direction dominates.
+pub fn stick_nav_vk(dx: f32, dy: f32) -> Option<i32> {
+    let (ax, ay) = (dx.abs(), dy.abs());
+    if ax == 0.0 && ay == 0.0 {
+        return None;
+    }
+    if ax >= ay {
+        Some(if dx < 0.0 { VK_PAD_DLEFT } else { VK_PAD_DRIGHT })
+    } else {
+        Some(if dy < 0.0 { VK_PAD_DUP } else { VK_PAD_DDOWN })
+    }
+}
+
+/// Resolve one pad edge to its single consuming layer through the single [`KeyMap`] pad
+/// bindings: higher layers use [`input::consume_layer`], L0 only owns non-coexist L0 actions
+/// whose pad is never a reserved navigation button (`PadA`/`PadB`/D-Pad).
 pub fn consume_pad_edge(
     pad_vk: i32,
     keymap: &KeyMap,
-    bindings: &PadBindings,
     layers: &LayerState,
 ) -> Option<(Action, ConsumeLayer)> {
-    let action = bindings.resolve_action(pad_vk)?;
+    let action = keymap.action_for_pad(pad_vk)?;
     let ev = KeyEvent { vk: pad_vk, down: true, repeat: false, mods: 0 };
     let order = [
         (layers.rebind_capture, ConsumeLayer::RebindCapture),
@@ -687,7 +780,7 @@ pub fn consume_pad_edge(
         }
         let eligible = match layer {
             ConsumeLayer::L0 => {
-                if layers.ui_menu_open {
+                if layers.ui_menu_open || input::NAV_VKS.contains(&pad_vk) {
                     false
                 } else {
                     action.is_l0() && !action.is_coexist()
@@ -705,7 +798,10 @@ pub fn consume_pad_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{coexist_bound_vks, DEFAULT_RESERVED_VKS, VK_E, VK_PAD_B, VK_PAD_DUP};
+    use crate::input::{
+        coexist_bound_vks, DEFAULT_RESERVED_VKS, VK_E, VK_PAD_A, VK_PAD_B, VK_PAD_DDOWN,
+        VK_PAD_DUP,
+    };
     use crate::ports::GamepadPort;
 
     struct FakePort {
@@ -760,9 +856,56 @@ mod tests {
         assert_eq!(c.buttons.len(), 12);
         assert_eq!(c.native_calls.iter().filter(|n| n.starts_with("PAD::")).count(), 28);
         assert!(c.native_calls.contains(&"HUD::_UI_PROMPT_SET_CONTROL_ACTION".to_string()));
-        assert!(!c.signature_confirmed);
-        assert!(!c.control_hashes_confirmed);
-        assert!(c.load_log().contains("signature_confirmed=0"));
+        assert!(c.signature_confirmed);
+        assert!(c.control_hashes_confirmed);
+        assert!(c.load_log().contains("signature_confirmed=1 control_hashes_confirmed=1"));
+        assert_eq!(c.buttons.iter().filter(|b| !b.control_hashes.is_empty()).count(), 10);
+        assert_eq!(c.buttons.iter().filter(|b| b.control_hashes.is_empty()).count(), 2);
+        // Data-driven menu_toggle default: LB (first unassigned non-navigation hashed button).
+        assert_eq!(c.default_bindings.get("menu_toggle").map(String::as_str), Some("LB"));
+    }
+
+    #[test]
+    fn embedded_control_hashes_follow_vise_ui_kit_families() {
+        let c = cfg();
+        // VISE scripts/lib/ui_kit_game.luau:18-34 READ (game menu / script pad / frontend).
+        assert_eq!(c.button("A").unwrap().control_hashes, vec![0x43DB_F61F, 0x3793_3367, 0xC7B5_340A]);
+        assert_eq!(c.button("B").unwrap().control_hashes, vec![0x3085_88E6, 0x22A3_B800, 0x156F_7119]);
+        assert_eq!(c.button("X").unwrap().control_hashes, vec![0xFBD7_B3E6, 0xA4DB_0458, 0x6DB8_C62F]);
+        assert_eq!(c.button("Y").unwrap().control_hashes, vec![0xD596_CFB0, 0x771D_6E13, 0x7C01_62C0]);
+        assert_eq!(c.button("LB").unwrap().control_hashes, vec![0xCBD5_B26E, 0xE624_C062, 0xE885_EF16]);
+        assert_eq!(c.button("RB").unwrap().control_hashes, vec![0x110A_D1D2, 0x91E9_231C, 0x17BE_C168]);
+        assert_eq!(c.button("DPAD_UP").unwrap().control_hashes, vec![0x911C_B09E, 0x0DC1_5ADD, 0x6319_DB71]);
+        assert_eq!(c.button("DPAD_DOWN").unwrap().control_hashes, vec![0x4403_F97F, 0xB1DA_5574, 0x05CA_7C52]);
+        assert_eq!(c.button("DPAD_LEFT").unwrap().control_hashes, vec![0xAD7F_CC5B, 0x1AF8_1D9E, 0xA65E_BAB4]);
+        assert_eq!(c.button("DPAD_RIGHT").unwrap().control_hashes, vec![0x65F9_EC5B, 0x82A9_B758, 0xDEB3_4313]);
+        // in-game verified accept/back names (pad_menu.h:181-182) are inside the lists.
+        assert!(c.button("A").unwrap().control_hashes.contains(&0xC7B5_340A));
+        assert!(c.button("B").unwrap().control_hashes.contains(&0x156F_7119));
+        // LT/RT have no locally verified gameplay control name.
+        assert!(c.button("LT").unwrap().control_hashes.is_empty());
+        assert!(c.button("RT").unwrap().control_hashes.is_empty());
+        // Axes: joaat of INPUT_MOVE_LR/UD (ui_kit_game.luau:70-71) and INPUT_LOOK_LR/UD.
+        assert_eq!(c.axis_hashes.get("LX"), Some(&0x4D8F_B4C1));
+        assert_eq!(c.axis_hashes.get("LY"), Some(&0xFDA8_3190));
+        assert_eq!(c.axis_hashes.get("RX"), Some(&0xA987_235F));
+        assert_eq!(c.axis_hashes.get("RY"), Some(&0xD204_7988));
+        assert_eq!(c.axis_hashes.get("LT"), Some(&0));
+        assert_eq!(c.axis_hashes.get("RT"), Some(&0));
+    }
+
+    #[test]
+    fn keyboard_activity_window_blocks_pad_attribution() {
+        let mut st = GamepadState::default();
+        assert!(!st.keyboard_recent(500, 150));
+        st.note_keyboard(1000);
+        assert!(st.keyboard_recent(1100, 150));
+        assert!(st.keyboard_recent(1150, 150));
+        assert!(!st.keyboard_recent(1151, 150));
+        st.note_keyboard(2000);
+        assert!(st.keyboard_recent(2000, 150));
+        assert!(!st.keyboard_recent(1999, 150), "timestamp ahead of now never qualifies");
+        assert_eq!(st.last_keyboard_ms, 2000);
     }
 
     #[test]
@@ -778,6 +921,19 @@ mod tests {
         assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
         let bad = base.replace("\"PAD::DISABLE_CONTROL_ACTION\"", "\"PAD::UNKNOWN_NATIVE\"");
         assert!(GamepadConfig::parse(&bad).is_ok(), "declarative list is checked by adapter resolver");
+        let bad = base.replace("\"keyboard_attribution_ms\": 150", "\"keyboard_attribution_ms\": 0");
+        assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
+        let bad = base.replace("\"control_hashes\": [1138488863,", "\"control_hashes\": [0,");
+        assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
+        let bad = base.replace("\"control_hash\": 1138488863,", "\"control_hash\": 7,");
+        assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
+        // Default gamepad bindings must name a hashed non-navigation button and an L0/menu action.
+        let bad = base.replace("\"menu_toggle\": \"LB\"", "\"menu_toggle\": \"A\"");
+        assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
+        let bad = base.replace("\"menu_toggle\": \"LB\"", "\"menu_toggle\": \"NO_SUCH\"");
+        assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
+        let bad = base.replace("\"menu_toggle\": \"LB\"", "\"no_such_action\": \"LB\"");
+        assert_eq!(GamepadConfig::parse(&bad), Err(AssetError::SchemaMismatch));
     }
 
     #[test]
@@ -876,7 +1032,31 @@ mod tests {
         let b = PadBindings::default_with_config(&c);
         assert_eq!(b.pad(Action::BondRevive), Some(VK_PAD_X));
         assert_eq!(b.pad(Action::WildCalm), Some(VK_PAD_X));
-        assert!(b.pad(Action::Follow).is_some(), "L0 actions get gamepad defaults");
+        assert!(b.pad(Action::Follow).is_some(), "hashed L0 actions get gamepad defaults");
+        // Config default_bindings gives menu_toggle LB; Y and RB go to the first two L0
+        // actions in Action order (SummonOrDismiss, Follow).
+        assert_eq!(b.pad(Action::MenuToggle), Some(c.button("LB").unwrap().pad_vk));
+        assert_eq!(b.pad(Action::SummonOrDismiss), Some(c.button("Y").unwrap().pad_vk));
+        assert_eq!(b.pad(Action::Follow), Some(c.button("RB").unwrap().pad_vk));
+        assert_eq!(b.pad(Action::Sit), None, "no more hashed free buttons");
+        let unhashed: Vec<i32> = cfg()
+            .buttons
+            .iter()
+            .filter(|d| d.control_hashes.is_empty())
+            .map(|d| d.pad_vk)
+            .collect();
+        assert_eq!(unhashed.len(), 2);
+        assert!(Action::ALL
+            .iter()
+            .filter_map(|a| b.pad(*a))
+            .all(|vk| !unhashed.contains(&vk)));
+        // No pad is a reserved navigation button.
+        assert!(Action::ALL
+            .iter()
+            .filter_map(|a| b.pad(*a))
+            .all(|vk| !input::NAV_VKS.contains(&vk)));
+        // The pad field of KeyMap is the same truth the view reads.
+        assert_eq!(b.km.pad(Action::Follow), b.pad(Action::Follow));
         let text = b.to_ini_lines();
         assert!(text.starts_with("[gamepad]\n"));
         let mut loaded = PadBindings::default_with_config(&c);
@@ -885,7 +1065,13 @@ mod tests {
             &KeyMap::default(),
             &c,
         );
-        assert_eq!(loaded.map, b.map);
+        for &action in &Action::ALL {
+            assert_eq!(loaded.pad(action), b.pad(action), "roundtrip {}", action.as_str());
+        }
+        // Defaults are materialized in KeyMap itself (single source for [keys] pad half).
+        let km = KeyMap::with_gamepad(&c);
+        assert_eq!(km.pad(Action::MenuToggle), b.pad(Action::MenuToggle));
+        assert_eq!(km.pad(Action::Follow), b.pad(Action::Follow));
     }
 
     #[test]
@@ -923,14 +1109,18 @@ mod tests {
         assert_eq!(line, format!("keymap: rebound action=bond_revive vk={} pad={}", VK_E, VK_PAD_X));
         assert_eq!(b.rebind(&km, Action::WildCalm, VK_PAD_X, &c).unwrap(), line.replace("bond_revive", "wild_calm"));
         assert_eq!(b.pad(Action::Follow), PadBindings::restore_defaults(&c).pad(Action::Follow));
+        // PadX stays unavailable to non-coexist actions through the shared KeyMap rules.
+        assert_eq!(
+            b.rebind(&km, Action::Follow, VK_PAD_X, &c),
+            Err(PadRebindError::Conflict(Action::BondRevive))
+        );
     }
 
     #[test]
     fn consume_pad_edge_uses_single_layer_priority() {
         let c = cfg();
-        let km = KeyMap::default();
-        let b = PadBindings::default_with_config(&c);
-        let vk = b.pad(Action::Follow).unwrap();
+        let km = KeyMap::with_gamepad(&c);
+        let vk = km.pad(Action::Follow).unwrap();
         let all = LayerState {
             rebind_capture: true,
             editing: true,
@@ -938,29 +1128,40 @@ mod tests {
             settings_page: true,
             ui_menu_open: false,
         };
-        assert_eq!(consume_pad_edge(vk, &km, &b, &all), Some((Action::Follow, ConsumeLayer::RebindCapture)));
+        assert_eq!(consume_pad_edge(vk, &km, &all), Some((Action::Follow, ConsumeLayer::RebindCapture)));
         let no_cap = LayerState { rebind_capture: false, ..all };
-        assert_eq!(consume_pad_edge(vk, &km, &b, &no_cap), Some((Action::Follow, ConsumeLayer::Edit)));
+        assert_eq!(consume_pad_edge(vk, &km, &no_cap), Some((Action::Follow, ConsumeLayer::Edit)));
         let no_edit = LayerState { editing: false, ..no_cap };
-        assert_eq!(consume_pad_edge(vk, &km, &b, &no_edit), Some((Action::Follow, ConsumeLayer::InteractMenu)));
+        assert_eq!(consume_pad_edge(vk, &km, &no_edit), Some((Action::Follow, ConsumeLayer::InteractMenu)));
         let no_interact = LayerState { interact_menu: false, ..no_edit };
-        assert_eq!(consume_pad_edge(vk, &km, &b, &no_interact), Some((Action::Follow, ConsumeLayer::SettingsPage)));
+        assert_eq!(consume_pad_edge(vk, &km, &no_interact), Some((Action::Follow, ConsumeLayer::SettingsPage)));
         let l0 = LayerState { settings_page: false, ..no_interact };
-        assert_eq!(consume_pad_edge(vk, &km, &b, &l0), Some((Action::Follow, ConsumeLayer::L0)));
+        assert_eq!(consume_pad_edge(vk, &km, &l0), Some((Action::Follow, ConsumeLayer::L0)));
     }
 
     #[test]
     fn consume_pad_edge_l0_excludes_coexist_and_unbound() {
         let c = cfg();
-        let km = KeyMap::default();
-        let b = PadBindings::default_with_config(&c);
+        let km = KeyMap::with_gamepad(&c);
         let l0 = LayerState::default();
-        assert_eq!(consume_pad_edge(VK_PAD_X, &km, &b, &l0), None);
-        assert_eq!(consume_pad_edge(VK_PAD_DUP, &km, &b, &l0), None);
+        assert_eq!(consume_pad_edge(VK_PAD_X, &km, &l0), None);
+        assert_eq!(consume_pad_edge(VK_PAD_DUP, &km, &l0), None);
+        // Navigation keys are never owned by L0 even if a stale binding tried to claim them.
+        assert_eq!(consume_pad_edge(VK_PAD_A, &km, &l0), None);
+        assert_eq!(consume_pad_edge(VK_PAD_DDOWN, &km, &l0), None);
         let ui = LayerState { ui_menu_open: true, ..Default::default() };
-        let vk = b.pad(Action::Follow).unwrap();
-        assert_eq!(consume_pad_edge(vk, &km, &b, &ui), None);
+        let vk = km.pad(Action::Follow).unwrap();
+        assert_eq!(consume_pad_edge(vk, &km, &ui), None);
         assert_eq!(coexist_bound_vks(&km), vec![VK_E, VK_PAD_X]);
+    }
+
+    #[test]
+    fn stick_direction_maps_to_dpad_navigation_vks() {
+        assert_eq!(stick_nav_vk(0.0, 0.0), None);
+        assert_eq!(stick_nav_vk(0.5, 0.0), Some(VK_PAD_DRIGHT));
+        assert_eq!(stick_nav_vk(-0.5, 0.1), Some(VK_PAD_DLEFT));
+        assert_eq!(stick_nav_vk(0.0, 0.8), Some(VK_PAD_DDOWN));
+        assert_eq!(stick_nav_vk(0.1, -0.8), Some(VK_PAD_DUP));
     }
 
     #[test]

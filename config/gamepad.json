@@ -5,25 +5,28 @@
     "keyboard_when_true": true,
     "pad_index": 0
   },
+  "default_bindings": {
+    "menu_toggle": "LB"
+  },
   "buttons": [
-    { "button": "A", "pad_vk": 195, "control_hash": 0, "nav": "confirm" },
-    { "button": "B", "pad_vk": 196, "control_hash": 0, "nav": "back" },
-    { "button": "X", "pad_vk": 197, "control_hash": 0, "nav": "none" },
-    { "button": "Y", "pad_vk": 198, "control_hash": 0, "nav": "none" },
-    { "button": "LB", "pad_vk": 199, "control_hash": 0, "nav": "none" },
-    { "button": "RB", "pad_vk": 200, "control_hash": 0, "nav": "none" },
+    { "button": "A", "pad_vk": 195, "control_hash": 1138488863, "control_hashes": [1138488863, 932393831, 3350541322], "nav": "confirm" },
+    { "button": "B", "pad_vk": 196, "control_hash": 814057702, "control_hashes": [814057702, 581154816, 359624985], "nav": "back" },
+    { "button": "X", "pad_vk": 197, "control_hash": 4225217510, "control_hashes": [4225217510, 2765816920, 1840825903], "nav": "none" },
+    { "button": "Y", "pad_vk": 198, "control_hash": 3583430576, "control_hashes": [3583430576, 1998417427, 2080465600], "nav": "none" },
+    { "button": "LB", "pad_vk": 199, "control_hash": 3419779694, "control_hashes": [3419779694, 3861168226, 3901091606], "nav": "none" },
+    { "button": "RB", "pad_vk": 200, "control_hash": 285921746, "control_hashes": [285921746, 2447975196, 398377320], "nav": "none" },
     { "button": "LT", "pad_vk": 201, "control_hash": 0, "nav": "none" },
     { "button": "RT", "pad_vk": 202, "control_hash": 0, "nav": "none" },
-    { "button": "DPAD_UP", "pad_vk": 203, "control_hash": 0, "nav": "up" },
-    { "button": "DPAD_DOWN", "pad_vk": 204, "control_hash": 0, "nav": "down" },
-    { "button": "DPAD_LEFT", "pad_vk": 205, "control_hash": 0, "nav": "left" },
-    { "button": "DPAD_RIGHT", "pad_vk": 206, "control_hash": 0, "nav": "right" }
+    { "button": "DPAD_UP", "pad_vk": 203, "control_hash": 2434576542, "control_hashes": [2434576542, 230775517, 1662638961], "nav": "up" },
+    { "button": "DPAD_DOWN", "pad_vk": 204, "control_hash": 1141111167, "control_hashes": [1141111167, 2983875956, 97156178], "nav": "down" },
+    { "button": "DPAD_LEFT", "pad_vk": 205, "control_hash": 2910833755, "control_hashes": [2910833755, 452468126, 2791226036], "nav": "left" },
+    { "button": "DPAD_RIGHT", "pad_vk": 206, "control_hash": 1710877787, "control_hashes": [1710877787, 2192160600, 3736290067], "nav": "right" }
   ],
   "axes": {
-    "LX": { "pad_vk": 0, "control_hash": 0 },
-    "LY": { "pad_vk": 0, "control_hash": 0 },
-    "RX": { "pad_vk": 0, "control_hash": 0 },
-    "RY": { "pad_vk": 0, "control_hash": 0 },
+    "LX": { "pad_vk": 0, "control_hash": 1301263553 },
+    "LY": { "pad_vk": 0, "control_hash": 4255658384 },
+    "RX": { "pad_vk": 0, "control_hash": 2844205919 },
+    "RY": { "pad_vk": 0, "control_hash": 3523508616 },
     "LT": { "pad_vk": 0, "control_hash": 0 },
     "RT": { "pad_vk": 0, "control_hash": 0 }
   },
@@ -32,6 +35,7 @@
     "sensitivity_milli": 2400,
     "max_axis_step_milli": 1000,
     "coexist_hold_ms": 900,
+    "keyboard_attribution_ms": 150,
     "query_natives": {
       "pressed": "PAD::IS_CONTROL_PRESSED",
       "just_pressed": "PAD::IS_CONTROL_JUST_PRESSED",
@@ -44,8 +48,8 @@
     "prompt_native": "HUD::_UI_PROMPT_SET_CONTROL_ACTION"
   },
   "native_chain": {
-    "signature_confirmed": false,
-    "control_hashes_confirmed": false,
+    "signature_confirmed": true,
+    "control_hashes_confirmed": true,
     "calls": [
       "PAD::DISABLE_CONTROL_ACTION",
       "PAD::ENABLE_CONTROL_ACTION",

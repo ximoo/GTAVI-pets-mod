@@ -91,15 +91,7 @@ fn source_of(v: &OutfitView<'_>) -> OutfitSource {
         .unwrap_or(OutfitSource::Native)
 }
 
-/// Resolve a stable `id` on demand from the single `AssetProvider` view.
-pub fn resolve_choice<P: PetOutfitProvider + ?Sized>(
-    provider: &P,
-    id: &str,
-) -> Result<OutfitChoice, OutfitResolveError> {
-    if id.is_empty() || id.len() > AssetsLimits::embedded().max_id_len {
-        return Err(OutfitResolveError::InvalidId);
-    }
-    let view = provider.resolve_outfit(id).ok_or(OutfitResolveError::NotFound)?;
+fn choice_of(view: OutfitView<'_>) -> Result<OutfitChoice, OutfitResolveError> {
     let source = source_of(&view);
     if source == OutfitSource::Injected {
         return Err(OutfitResolveError::InjectedDisabled);
@@ -119,6 +111,37 @@ pub fn resolve_choice<P: PetOutfitProvider + ?Sized>(
         greyed: !view.verified,
         source,
     })
+}
+
+/// Resolve a stable `id` on demand from the single `AssetProvider` view.
+pub fn resolve_choice<P: PetOutfitProvider + ?Sized>(
+    provider: &P,
+    id: &str,
+) -> Result<OutfitChoice, OutfitResolveError> {
+    if id.is_empty() || id.len() > AssetsLimits::embedded().max_id_len {
+        return Err(OutfitResolveError::InvalidId);
+    }
+    let view = provider.resolve_outfit(id).ok_or(OutfitResolveError::NotFound)?;
+    choice_of(view)
+}
+
+/// Resolve the catalog entry for one live `(model, look)` pair (the game asks for the look by
+/// hash on the current pet model; the stable `outfit_id` and native refs come from the single
+/// catalogue, never from a hand-built id).
+pub fn resolve_look<P: PetOutfitProvider + ?Sized>(
+    provider: &P,
+    model: u64,
+    look: u32,
+) -> Result<OutfitChoice, OutfitResolveError> {
+    if model == 0 || look == 0 {
+        return Err(OutfitResolveError::NotFound);
+    }
+    let view = provider
+        .outfit_catalog()
+        .into_iter()
+        .find(|v| v.model_hash == Some(model) && v.look == Some(look))
+        .ok_or(OutfitResolveError::NotFound)?;
+    choice_of(view)
 }
 
 /// `capability: denied species=<s> action=wear_outfit reason=no_outfit_label`
@@ -505,6 +528,22 @@ mod tests {
         assert_eq!(picked.species, "dog");
         assert_eq!(picked.collection, "none");
         assert_eq!(resolve_choice(&c, SHEPHERD_ID).unwrap().look, 0x14A6042A);
+    }
+
+    #[test]
+    fn resolve_look_finds_catalog_entry_by_model_and_look_hash() {
+        let c = catalog();
+        let by_look = resolve_look(&c, 0x696AD784718503C1, 0x4C051B3F).unwrap();
+        assert_eq!(by_look, resolve_choice(&c, FIRST_ID).unwrap());
+        let shepherd = resolve_look(&c, 0x1CFE14F55D98CE23, 0x14A6042A).unwrap();
+        assert_eq!(shepherd.id, SHEPHERD_ID);
+        assert_eq!(shepherd.model, 0x1CFE14F55D98CE23);
+        assert_eq!(resolve_look(&c, 0x696AD784718503C1, 0x14A6042A).unwrap_err(),
+            OutfitResolveError::NotFound);
+        assert_eq!(resolve_look(&c, 0x696AD784718503C1, 0).unwrap_err(),
+            OutfitResolveError::NotFound);
+        assert_eq!(resolve_look(&c, 0, 0x4C051B3F).unwrap_err(),
+            OutfitResolveError::NotFound);
     }
 
     #[test]

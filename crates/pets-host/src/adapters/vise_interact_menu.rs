@@ -74,53 +74,104 @@ impl Default for PartnerProbe {
     }
 }
 
-/// Low-cost presence check (two natives) used while the panel is closed and auto-open is armed.
-pub fn probe_partner_presence() -> PartnerProbe {
-    let l = im::layout();
-    let fallback = Anchor {
+/// Deterministic single-protagonist fallback anchor from the declarative layout.
+fn fallback_anchor(l: &im::InteractMenuLayout) -> Anchor {
+    Anchor {
         x: l.panel.default_anchor_x,
         y: l.panel.default_anchor_y,
         visible: false,
-    };
-    let mut probe = PartnerProbe { anchor: fallback, ..Default::default() };
-    if !has_cap(CAP_NATIVES) {
+    }
+}
+
+/// Native call signatures injected so tests can prove the `native_probe=false` gate issues
+/// zero native calls without touching VISE.
+type NativeInvoke = fn(u64, &[u64]) -> NativeResult;
+type NativeBoolInvoke = fn(u64, &[u64]) -> bool;
+
+/// Low-cost presence check (two natives) used while the panel is closed and auto-open is armed.
+/// With `interact_menu.native_probe=false` (the default) this performs zero native calls and
+/// returns the single-protagonist fallback snapshot.
+pub fn probe_partner_presence() -> PartnerProbe {
+    probe_partner_presence_with(
+        im::layout(),
+        has_cap(CAP_NATIVES),
+        vise_native,
+        vise_native_bool,
+    )
+}
+
+fn probe_partner_presence_with(
+    l: &im::InteractMenuLayout,
+    native_cap: bool,
+    invoke: NativeInvoke,
+    invoke_bool: NativeBoolInvoke,
+) -> PartnerProbe {
+    let probe = PartnerProbe { anchor: fallback_anchor(l), ..Default::default() };
+    // Dual-protagonist native parameter grids are uncalibrated on real hardware; the
+    // declarative switch keeps every partner native off unless explicitly enabled.
+    if !l.native_probe {
         return probe;
     }
+    if !native_cap {
+        return probe;
+    }
+    let mut probe = probe;
     let mut cells = Vec::new();
     push_i32(&mut cells, 0);
-    let partner = vise_native(abi_natives::PLAYER::_GET_PARTNER_PED, &cells);
+    let partner = invoke(abi_natives::PLAYER::_GET_PARTNER_PED, &cells);
     probe.ped_a = partner.u64(0);
     probe.ped_b = partner.u64(1);
     if (probe.ped_a | probe.ped_b) == 0 {
         return probe;
     }
     let on_screen = [probe.ped_a, probe.ped_b];
-    probe.partner_present = vise_native_bool(abi_natives::ENTITY::IS_ENTITY_ON_SCREEN, &on_screen);
+    probe.partner_present =
+        invoke_bool(abi_natives::ENTITY::IS_ENTITY_ON_SCREEN, &on_screen);
     probe
 }
 
 /// Query the other protagonist and its screen projection on the script thread.
+/// With `interact_menu.native_probe=false` (the default) this performs zero native calls and
+/// returns `PartnerProbe::default()` with the declarative fallback anchor so the pet panel
+/// still opens as a single-protagonist floating panel.
 pub fn probe_partner(species: &str) -> PartnerProbe {
-    let l = im::layout();
-    let fallback = Anchor {
-        x: l.panel.default_anchor_x,
-        y: l.panel.default_anchor_y,
-        visible: false,
-    };
-    let mut probe = probe_partner_presence();
+    probe_partner_with(
+        im::layout(),
+        species,
+        has_cap(CAP_NATIVES),
+        vise_native,
+        vise_native_bool,
+    )
+}
+
+fn probe_partner_with(
+    l: &im::InteractMenuLayout,
+    species: &str,
+    native_cap: bool,
+    invoke: NativeInvoke,
+    invoke_bool: NativeBoolInvoke,
+) -> PartnerProbe {
+    let fallback = fallback_anchor(l);
+    if !l.native_probe {
+        return PartnerProbe { anchor: fallback, ..Default::default() };
+    }
+    let mut probe = probe_partner_presence_with(l, native_cap, invoke, invoke_bool);
     probe.anchor = fallback;
     if !probe.partner_present {
         return probe;
     }
+    // The block below is the original opt-in dual-protagonist probe. It stays behind
+    // `native_probe` (true) and awaits T10/T13 real-hardware calibration of the native
+    // argument grids; it must never be enabled by default.
     let ped_a = probe.ped_a;
     let ped_b = probe.ped_b;
     let mut hash_cells = Vec::new();
     push_i32(&mut hash_cells, 0);
-    let hash = vise_native(abi_natives::PLAYER::_GET_PARTNER_PLAYER_CHARACTER_HASH, &hash_cells).u32(0);
+    let hash = invoke(abi_natives::PLAYER::_GET_PARTNER_PLAYER_CHARACTER_HASH, &hash_cells).u32(0);
     let character = im::partner_from_hash(l, hash);
     // Dual-protagonist switch being active is an additional signal, never a requirement:
     // a partner ped on screen is enough to anchor the nested context panel.
-    let _ = vise_native_bool(abi_natives::PLAYER::_IS_SWITCH_PARTNER_ACTIVE, &[]);
+    let _ = invoke_bool(abi_natives::PLAYER::_IS_SWITCH_PARTNER_ACTIVE, &[]);
 
     // World-to-screen projection parameter grid and out-pointer alignment are not yet
     // calibrated on real hardware. Keep the deterministic fallback anchor instead of
@@ -313,6 +364,23 @@ mod tests {
 
     thread_local! {
         static CALLS: RefCell<Vec<(u64, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
+        static NATIVE_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn recording_native(id: u64, _args: &[u64]) -> NativeResult {
+        NATIVE_CALLS.with(|c| c.borrow_mut().push(id));
+        NativeResult::default()
+    }
+
+    fn recording_bool(id: u64, _args: &[u64]) -> bool {
+        NATIVE_CALLS.with(|c| c.borrow_mut().push(id));
+        false
+    }
+
+    fn enabled_layout() -> im::InteractMenuLayout {
+        let json = pets_core::api::legacy::config::EMBEDDED_UI_LAYOUT_JSON
+            .replacen("\"native_probe\": false", "\"native_probe\": true", 1);
+        im::InteractMenuLayout::parse(&json).expect("native_probe=true fixture must parse")
     }
 
     fn void_ok_stub(id: u64, args: &[u64]) -> (vise_status_t, NativeResult) {
@@ -365,6 +433,64 @@ mod tests {
         let hint_y = panel.bottom() - p.hint_font;
         assert!(hint_y >= last.bottom(), "hint must not overlap the last row");
         assert!(hint_y + p.hint_font <= panel.bottom(), "hint must stay inside the panel");
+    }
+
+    #[test]
+    fn native_probe_off_issues_zero_native_calls_and_returns_fallback() {
+        let l = im::layout();
+        assert!(!l.native_probe, "native_probe must default to false");
+        NATIVE_CALLS.with(|c| c.borrow_mut().clear());
+        let presence = probe_partner_presence_with(l, true, recording_native, recording_bool);
+        let full = probe_partner_with(l, "dog", true, recording_native, recording_bool);
+        assert!(
+            NATIVE_CALLS.with(|c| c.borrow().is_empty()),
+            "native_probe=false must not reach any partner native"
+        );
+        let fallback = Anchor {
+            x: l.panel.default_anchor_x,
+            y: l.panel.default_anchor_y,
+            visible: false,
+        };
+        let expected = PartnerProbe { anchor: fallback, ..Default::default() };
+        assert_eq!(presence, expected);
+        assert_eq!(full, expected);
+        assert!(!full.partner_present);
+        assert_eq!(full.partner_character, PartnerCharacter::None);
+        assert_eq!(full.ped_a | full.ped_b, 0);
+    }
+
+    #[test]
+    fn native_probe_on_gate_still_reaches_the_invoke_path() {
+        let l = enabled_layout();
+        assert!(l.native_probe);
+        NATIVE_CALLS.with(|c| c.borrow_mut().clear());
+        let _ = probe_partner_presence_with(&l, true, recording_native, recording_bool);
+        assert_eq!(
+            NATIVE_CALLS.with(|c| c.borrow().clone()),
+            vec![abi_natives::PLAYER::_GET_PARTNER_PED]
+        );
+        NATIVE_CALLS.with(|c| c.borrow_mut().clear());
+        let probe = probe_partner_with(&l, "dog", true, recording_native, recording_bool);
+        assert!(!probe.partner_present, "zero-ped stub ends the probe after the presence native");
+        assert_eq!(
+            NATIVE_CALLS.with(|c| c.borrow().clone()),
+            vec![abi_natives::PLAYER::_GET_PARTNER_PED]
+        );
+    }
+
+    #[test]
+    fn public_probe_partner_defaults_to_single_protagonist_fallback_anchor() {
+        let l = im::layout();
+        let probe = probe_partner("dog");
+        assert!(!probe.partner_present);
+        assert_eq!(probe.partner_character, PartnerCharacter::None);
+        assert_eq!(
+            probe.anchor,
+            Anchor { x: l.panel.default_anchor_x, y: l.panel.default_anchor_y, visible: false }
+        );
+        let presence = probe_partner_presence();
+        assert!(!presence.partner_present);
+        assert_eq!(presence.anchor, probe.anchor);
     }
 
     #[test]
