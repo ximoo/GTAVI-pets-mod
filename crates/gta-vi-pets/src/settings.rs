@@ -634,7 +634,7 @@ pub fn close_page() {
 }
 
 pub fn open_page() {
-    if l2_active() {
+    if crate::gameui_page::ensure_created() && l2_active() {
         crate::gameui_page::open();
         return;
     }

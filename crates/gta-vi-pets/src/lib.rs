@@ -310,7 +310,7 @@ unsafe extern "system" fn on_pause_select(_user: *mut c_void, entry: vise_handle
         return 0;
     }
     PAUSE_ENTRY.store(pack_handle(entry), Ordering::Release);
-    if gameui_page::gameui_active() {
+    if gameui_page::ensure_created() && gameui_page::gameui_active() {
         gameui_page::open();
     } else {
         settings::open_page();
