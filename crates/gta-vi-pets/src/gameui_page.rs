@@ -359,7 +359,7 @@ pub fn probe() -> bool {
     ok
 }
 
-/// Create the native 3-tab page on demand (script fiber), never at startup.
+/// Ensure the native 3-tab page exists (script fiber), creating it if needed.
 pub fn ensure_created() -> bool {
     if CREATED.load(Ordering::Acquire) || SHUTDOWN_DEFERRED.load(Ordering::Acquire) {
         return gameui_active();
@@ -626,7 +626,7 @@ fn handle_row_change(declared_id: u32, value: i32) {
     }
 }
 
-/// Script tick: poll open/focus/rows only after a page was requested; defer destroy on shutdown.
+/// Script tick: create on first tick, poll open/focus/rows, defer destroy on shutdown.
 pub fn poll() {
     if SHUTDOWN_DEFERRED.load(Ordering::Acquire) {
         if !CREATED.load(Ordering::Acquire) {
@@ -641,6 +641,7 @@ pub fn poll() {
         return;
     }
     if !CREATED.load(Ordering::Acquire) {
+        create();
         return;
     }
     let page_id = handles_slot().lock().unwrap_or_else(|e| e.into_inner()).page_id;
