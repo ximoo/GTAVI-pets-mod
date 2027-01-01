@@ -1095,6 +1095,20 @@ pub trait Host {
     fn pet_toggle_lethal(&mut self) {}
     fn watch_toggle(&mut self) {}
     fn pet_cmd_roam(&mut self) {}
+    /// §5.6 飞鸟第一人称共享视野 toggle.
+    fn bird_view_toggle(&mut self) {}
+    /// §5.6 / §2.5 标记敌人 in bird view / stealth mark.
+    fn mark_enemy(&mut self) {}
+    /// §5.7 上马 / 下马.
+    fn mount_ride(&mut self) {}
+    /// §5.7 马鞍包存取界面.
+    fn saddle_bag(&mut self) {}
+    /// §5.1 递枪.
+    fn handover_weapon(&mut self) {}
+    /// §5.2 拿包 / 卸包.
+    fn carry_bag(&mut self) {}
+    /// §5.3 销赃带回.
+    fn contraband_bring(&mut self) {}
 }
 
 /// The key's log name (`note`), if it is in the 0.1.0 compatibility table.
@@ -1214,6 +1228,34 @@ pub fn input_tick(input: &mut Input, host: &mut dyn Host) {
         note(Action::Roam.as_str());
         host.pet_cmd_roam();
     }
+    if edge(input, host, Action::BirdViewToggle) {
+        note(Action::BirdViewToggle.as_str());
+        host.bird_view_toggle();
+    }
+    if edge(input, host, Action::MarkEnemy) {
+        note(Action::MarkEnemy.as_str());
+        host.mark_enemy();
+    }
+    if edge(input, host, Action::MountRide) {
+        note(Action::MountRide.as_str());
+        host.mount_ride();
+    }
+    if edge(input, host, Action::SaddleBag) {
+        note(Action::SaddleBag.as_str());
+        host.saddle_bag();
+    }
+    if edge(input, host, Action::HandoverWeapon) {
+        note(Action::HandoverWeapon.as_str());
+        host.handover_weapon();
+    }
+    if edge(input, host, Action::CarryBag) {
+        note(Action::CarryBag.as_str());
+        host.carry_bag();
+    }
+    if edge(input, host, Action::ContrabandBring) {
+        note(Action::ContrabandBring.as_str());
+        host.contraband_bring();
+    }
     host.menu_tick();
 }
 
@@ -1319,6 +1361,27 @@ mod tests {
         }
         fn pet_cmd_roam(&mut self) {
             self.calls.push("cmd_roam");
+        }
+        fn bird_view_toggle(&mut self) {
+            self.calls.push("bird_view");
+        }
+        fn mark_enemy(&mut self) {
+            self.calls.push("mark_enemy");
+        }
+        fn mount_ride(&mut self) {
+            self.calls.push("mount_ride");
+        }
+        fn saddle_bag(&mut self) {
+            self.calls.push("saddle_bag");
+        }
+        fn handover_weapon(&mut self) {
+            self.calls.push("handover_weapon");
+        }
+        fn carry_bag(&mut self) {
+            self.calls.push("carry_bag");
+        }
+        fn contraband_bring(&mut self) {
+            self.calls.push("contraband_bring");
         }
     }
 
@@ -1446,6 +1509,44 @@ mod tests {
         );
 
         // Keys still held: down is already true, so no new edges fire.
+        f.calls.clear();
+        f.now = 6000;
+        input_tick(&mut input, &mut f);
+        assert_eq!(f.calls, vec!["menu_tick"]);
+    }
+
+    #[test]
+    fn enhanced_hotkeys_dispatch_once_per_press_in_order() {
+        let mut input = Input::new();
+        let mut f = Fake::new();
+        let pressed = [
+            Action::BirdViewToggle,
+            Action::MarkEnemy,
+            Action::MountRide,
+            Action::SaddleBag,
+            Action::HandoverWeapon,
+            Action::CarryBag,
+            Action::ContrabandBring,
+        ];
+        let vks: Vec<i32> = pressed.iter().map(|a| input.keymap().vk(*a).unwrap()).collect();
+        f.down = vks.iter().rev().copied().collect();
+        f.now = 5000;
+        input_tick(&mut input, &mut f);
+        assert_eq!(
+            f.calls,
+            vec![
+                "bird_view",
+                "mark_enemy",
+                "mount_ride",
+                "saddle_bag",
+                "handover_weapon",
+                "carry_bag",
+                "contraband_bring",
+                "menu_tick",
+            ]
+        );
+
+        // Still held: no new edges.
         f.calls.clear();
         f.now = 6000;
         input_tick(&mut input, &mut f);

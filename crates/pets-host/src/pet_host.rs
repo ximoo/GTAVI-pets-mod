@@ -241,6 +241,9 @@ pub struct K9Host {
     pub(crate) look_result: Option<(Ped, u32, bool)>,
     /// Set on disable: the next script tick releases a live request (natives stay on the tick).
     pub(crate) outfit_rollback_pending: bool,
+    /// §5 live enhanced-interaction controllers (handover / bag / fence / bird / mark / mount /
+    /// saddlebag). Driven from the script tick and the L0/L1 action entries only.
+    pub(crate) live: crate::adapters::live::LiveOps,
 }
 
 impl K9Host {
@@ -249,8 +252,12 @@ impl K9Host {
         pet::pet_set_data_dir(Some(plugins_dir.to_path_buf()));
         let cfg = config::config_load(plugins_dir);
         let mut s = persist::settings_load(plugins_dir);
-        if s.lang != "zh" && s.lang != "en" {
-            s.lang = if zh { "zh" } else { "en" }.to_string();
+        // The plugin INI `[pets] language` (resolved to `zh` by `settings::load`, including the
+        // `auto` system-UI fallback) is the user-facing source of truth; `pets.json`'s `lang`
+        // is only the persisted copy, stale after an INI edit or a system-language change.
+        let want_lang = if zh { "zh" } else { "en" };
+        if s.lang != want_lang {
+            s.lang = want_lang.to_string();
         }
         let mut host = Self {
             plugins_dir: plugins_dir.to_path_buf(),
@@ -282,6 +289,7 @@ impl K9Host {
             outfit_ped: None,
             look_result: None,
             outfit_rollback_pending: false,
+            live: crate::adapters::live::LiveOps::new(),
         };
         platform::overlay_start(&mut host.overlay);
         pet::pet_init(&mut host, pet::PetState::default(), s);
@@ -319,6 +327,20 @@ impl K9Host {
 
     pub fn config_snapshot(&self) -> Config {
         self.config.clone()
+    }
+
+    /// Propagate a runtime language switch (settings page Apply) to the live pet settings so
+    /// pet-core toasts/strings follow the INI `[pets] language` without a game restart.
+    pub fn apply_language(&mut self, zh: bool) {
+        let want = if zh { "zh" } else { "en" };
+        self.sync_from_pet();
+        if self.settings.lang == want {
+            return;
+        }
+        self.settings.lang = want.to_string();
+        self.sync_to_pet();
+        pet::pet_set_dirty(true);
+        log_line(&format!("settings: language applied lang={want}"));
     }
 
     /// Writes one `Key=value` into `companion-pets.ini`, reloads it and applies it to the running
@@ -479,6 +501,9 @@ impl K9Host {
         // A live outfit request must still get its `_RELEASE_OUTFIT_REQUEST`; the tick performs
         // the release so the native call stays in script-tick context.
         self.outfit_rollback_pending = true;
+        for line in self.live.on_disable() {
+            log_line(&line);
+        }
         self.clear_pet_blip();
     }
 
@@ -493,6 +518,9 @@ impl K9Host {
                 &mut self.look_result,
             );
         }
+        // §5 live enhanced features: ticked even while disabled so a pending release/camera
+        // restore always completes on the script tick instead of leaking.
+        self.live_tick(ui_open);
         if !self.enabled {
             // §2.4: `enabled = 0` only stops spawn / interaction / ztick; it must never summon,
             // dismiss/release or overwrite any roster, individual field or key binding.
@@ -548,6 +576,72 @@ impl K9Host {
             pet::pet_set_dirty(false);
             self.sync_from_pet();
             self.last_save = now;
+        }
+    }
+
+    // --- §5 live enhanced interactions ---
+
+    /// Snapshot of the live active pet for the enhanced-interaction controllers:
+    /// `(entity, species, uid, name)`. Entity is `None` unless the pet ped is live.
+    fn live_snapshot(&self) -> (Option<(u64, u64)>, String, String, String) {
+        let st = pet::pet_state();
+        let s = pet::pet_settings();
+        let (species, uid, name) = pet::pet_with(|p| {
+            let e = p.roster.active().cloned();
+            (
+                e.as_ref().map(|x| x.species.clone()).unwrap_or_else(|| s.species.clone()),
+                e.as_ref().map(|x| x.uid.clone()).unwrap_or_else(|| st.uid.clone()),
+                e.as_ref().map(|x| x.name.clone()).unwrap_or_else(|| s.name.clone()),
+            )
+        });
+        let live = st.ped.valid()
+            && st.mode != pet::Mode::Dismissed
+            && st.mode != pet::Mode::Dead;
+        let ped = live.then_some((st.ped.a, st.ped.b));
+        (ped, species, uid, name)
+    }
+
+    /// Gather the per-tick live facts handed to every enhanced feature.
+    pub(crate) fn live_ctx<'a>(
+        &mut self,
+        caps: &'a pets_core::api::legacy::capability::CapabilityTable,
+        ui_open: bool,
+    ) -> crate::adapters::live::LiveCtx<'a> {
+        let now_ms = tick_count();
+        let player = <Self as pet::Host>::player_ped(self);
+        let (pet, species, uid, name) = self.live_snapshot();
+        let foreground = platform::overlay_game_foreground(self);
+        crate::adapters::live::LiveCtx {
+            now_ms,
+            player: (player.a, player.b),
+            pet,
+            species,
+            uid,
+            name,
+            ui_open,
+            enabled: self.enabled,
+            foreground,
+            caps,
+        }
+    }
+
+    /// Route one key / L1 action edge to its owning enhanced feature.
+    pub fn live_action(&mut self, action: crate::adapters::live::LiveAction) {
+        let caps = pets_core::state::active_capabilities();
+        let ctx = self.live_ctx(&caps, false);
+        let lines = self.live.on_action(action, &ctx);
+        for line in lines {
+            log_line(&line);
+        }
+    }
+
+    /// Script-tick step for all enhanced features.
+    pub(crate) fn live_tick(&mut self, ui_open: bool) {
+        let caps = pets_core::state::active_capabilities();
+        let ctx = self.live_ctx(&caps, ui_open);
+        let lines = self.live.tick(&ctx);
+        for line in lines {
+            log_line(&line);
         }
     }
 
@@ -990,6 +1084,7 @@ mod tests {
             outfit_ped,
             look_result: None,
             outfit_rollback_pending: false,
+            live: crate::adapters::live::LiveOps::new(),
         }
     }
 

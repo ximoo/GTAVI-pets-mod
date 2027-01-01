@@ -8,6 +8,7 @@
     "require_alive": true,
     "require_hostile": true,
     "min_target_hp": 1,
+    "hostile_probe_radius_cm": 150,
     "target_types": ["hostile_ped", "suspicious_ped"]
   },
   "tag": {
@@ -18,6 +19,7 @@
   },
   "native_chain": {
     "signature_confirmed": false,
+    "readback": "ENTITY::_HAS_ENTITY_TAG",
     "calls": [
       "ENTITY::_HAS_ENTITY_TAG",
       "ENTITY::_ADD_ENTITY_TAG",

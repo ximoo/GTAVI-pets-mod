@@ -52,3 +52,4 @@ pub mod vise_fence;
 pub mod vise_mount;
 pub mod vise_saddlebag;
 pub mod vise_weapon;
+pub mod live;

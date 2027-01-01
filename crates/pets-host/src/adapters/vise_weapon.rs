@@ -1,21 +1,22 @@
 //! VISE host adapter for the carrying-and-receiving weapon handover chain.
 //!
-//! Only named symbols from `pets_abi::natives` are referenced. The authoritative 1.0.2.1
-//! profile publishes hash/name/rva only (no argument-slot layout), so candidate cells are built
-//! declaratively from `config/handover.json` and execution is gated on
-//! `native_chain.signature_confirmed`. While unconfirmed the adapter constructs the plan and
-//! invokes no native; out-pointer buffers use 16-byte aligned stack cells. All calls happen on
-//! the script tick thread, never from `on_key` / `register_hud` callbacks.
+//! Only named symbols from `pets_abi::natives` are referenced. Every native cell layout follows
+//! the authoritative GTA VI 1.0.2.1 nativedb (`D:/GTV/Victory/download/upstream/repos/mods/
+//! gta6-mod-team/kit/ModDev/nativedb/natives-1794606036.json`): `args` is the total VM cell count
+//! where `entity` = 2 cells, `vector3` = 2 packed cells (x|y, z), every scalar = 1 cell and every
+//! out pointer = 1 cell; `ret` is not counted. Out-pointer buffers use 16-byte aligned stack cells
+//! living across the synchronous call. All calls happen on the script tick thread, never from
+//! `on_key` / `register_hud` callbacks. Software success for void natives (`ret == null`) is the
+//! `VISE_OK` dispatch status; value-returning natives are checked through their result cell.
 
 use pets_abi::natives::{ENTITY, WEAPON};
 use pets_abi::VISE_OK;
-use pets_core::api::legacy::capability::CapabilityState;
+use pets_core::api::legacy::capability::{self, Action, CapabilityState};
+use pets_core::api::legacy::clearance::CM_PER_M;
 use pets_core::api::legacy::interact::{
     HandoverConfig, HandoverPhase, HandoverState, WeaponSnapshot,
 };
 use pets_native::NativeResult;
-
-use crate::log_line;
 
 /// Native invoker: `None` means VISE reported a non-OK status for that call.
 /// Production uses `crate::vise_native_status`; tests inject a deterministic recorder.
@@ -32,6 +33,18 @@ pub const WEAPON_SYMBOL_ORDER: [&str; 9] = [
     "WEAPON::SET_CURRENT_PED_WEAPON",
     "WEAPON::SET_PED_AMMO_BY_TYPE",
 ];
+
+/// Total VM cell counts per declared symbol (`args` in the 1.0.2.1 nativedb).
+pub const WEAPON_SYMBOL_ARGS: [usize; 9] = [5, 2, 3, 3, 2, 14, 4, 8, 5];
+
+/// `ATTACH_ENTITY_TO_ENTITY` boolean toggles (p9, useSoftPinning, collision, isPed) and vertex.
+/// Structural defaults; semantics are not behaviour-verified on target (T6).
+const ATTACH_TOGGLES: [u64; 4] = [1, 1, 1, 0];
+const ATTACH_VERTEX: u64 = 0;
+
+/// `DETACH_ENTITY` boolean toggles (applyVelocity, collideWithWorld).
+const DETACH_VELOCITY: u64 = 0;
+const DETACH_COLLIDE: u64 = 1;
 
 fn production_invoke(id: u64, args: &[u64]) -> Option<NativeResult> {
     let (status, result) = crate::vise_native_status(id, args);
@@ -82,6 +95,80 @@ fn out_ptr<T>(cell: &mut T) -> u64 {
     (cell as *mut T) as usize as u64
 }
 
+/// Pack a float vector into the two VM cells used for `vector3` (`x|y`, `z`).
+fn push_vec3_f32(cells: &mut Vec<u64>, x: f32, y: f32, z: f32) {
+    let lo = x.to_bits() as u64 | ((y.to_bits() as u64) << 32);
+    cells.push(lo);
+    cells.push(z.to_bits() as u64);
+}
+
+/// Centimetre-declared offsets converted to metres and packed into two cells.
+fn push_vec3_x100(cells: &mut Vec<u64>, v: &[i64; 3]) {
+    push_vec3_f32(
+        cells,
+        v[0] as f32 / CM_PER_M,
+        v[1] as f32 / CM_PER_M,
+        v[2] as f32 / CM_PER_M,
+    );
+}
+
+/// `WEAPON::GET_CURRENT_PED_WEAPON` — args=5: entity(2), out hash ptr(1), out int ptr(1), bool(1).
+pub fn get_current_weapon_cells(
+    player: (u64, u64),
+    out_weapon: &mut AlignedScalarCell,
+    out_extra: &mut AlignedScalarCell,
+) -> Vec<u64> {
+    vec![
+        player.0,
+        player.1,
+        out_ptr(out_weapon),
+        out_ptr(out_extra),
+        0,
+    ]
+}
+
+/// `ENTITY::ATTACH_ENTITY_TO_ENTITY` — args=14:
+/// entity(2), entity(2), int bone(1), vector3 pos(2), vector3 rot(2), 4 bools(4), int(1).
+pub fn attach_entity_cells(
+    child: (u64, u64),
+    parent: (u64, u64),
+    bone: u64,
+    offset_x100: &[i64; 3],
+) -> Vec<u64> {
+    let mut c = Vec::with_capacity(14);
+    c.push(child.0);
+    c.push(child.1);
+    c.push(parent.0);
+    c.push(parent.1);
+    c.push(bone);
+    push_vec3_x100(&mut c, offset_x100);
+    push_vec3_f32(&mut c, 0.0, 0.0, 0.0);
+    c.extend_from_slice(&ATTACH_TOGGLES);
+    c.push(ATTACH_VERTEX);
+    c
+}
+
+/// `ENTITY::DETACH_ENTITY` — args=4: entity(2), bool(1), bool(1).
+pub fn detach_entity_cells(entity: (u64, u64)) -> Vec<u64> {
+    vec![entity.0, entity.1, DETACH_VELOCITY, DETACH_COLLIDE]
+}
+
+/// `WEAPON::SET_CURRENT_PED_WEAPON` — args=8:
+/// entity(2), uint weapon(1), bool equip(1), int(1), bool(1), bool(1), int(1).
+pub fn set_current_weapon_cells(player: (u64, u64), weapon: u64) -> Vec<u64> {
+    vec![player.0, player.1, weapon, 1, 0, 0, 0, 0]
+}
+
+/// `WEAPON::SET_PED_AMMO_BY_TYPE` — args=5: entity(2), uint weapon(1), int ammo(1), uint(1).
+pub fn set_ped_ammo_cells(player: (u64, u64), weapon: u64, ammo: i32) -> Vec<u64> {
+    vec![player.0, player.1, weapon, ammo as u32 as u64, 0]
+}
+
+/// `ENTITY::GET_ENTITY_COORDS` — args=3: entity(2), bool(1).
+pub fn entity_coords_cells(entity: (u64, u64)) -> Vec<u64> {
+    vec![entity.0, entity.1, 1]
+}
+
 /// Facts used to build candidate cells and confirmed dispatch arguments.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WeaponFacts {
@@ -111,34 +198,30 @@ pub struct WeaponCallPlan {
 
 /// Build the candidate call plan from config + facts without calling natives.
 /// Returns `None` if config declares a symbol outside the authoritative whitelist.
+/// Declarative out-pointer slots are zero here; the live dispatch substitutes real stack cells.
 pub fn build_plan(cfg: &HandoverConfig, facts: &WeaponFacts) -> Option<WeaponCallPlan> {
     let mut calls = Vec::with_capacity(cfg.native_calls.len());
     for declared in &cfg.native_calls {
         let (symbol, hash) = resolve_weapon_native(declared)?;
         let cells = match symbol {
-            "WEAPON::GET_CURRENT_PED_WEAPON"
-            | "WEAPON::GET_SELECTED_PED_WEAPON"
-            | "WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX"
-            | "WEAPON::GET_WEAPON_OBJECT_FROM_PED" => {
-                vec![facts.player.0, facts.player.1, facts.weapon, 0]
+            "WEAPON::GET_CURRENT_PED_WEAPON" => {
+                vec![facts.player.0, facts.player.1, 0, 0, 0]
             }
-            "WEAPON::GET_PED_AMMO_BY_TYPE"
-            | "WEAPON::SET_CURRENT_PED_WEAPON"
-            | "WEAPON::SET_PED_AMMO_BY_TYPE" => {
-                vec![facts.player.0, facts.player.1, facts.weapon, facts.ammo as u64]
+            "WEAPON::GET_SELECTED_PED_WEAPON"
+            | "WEAPON::GET_WEAPON_OBJECT_FROM_PED" => vec![facts.player.0, facts.player.1],
+            "WEAPON::GET_PED_AMMO_BY_TYPE" => vec![facts.player.0, facts.player.1, facts.weapon],
+            "WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX" => {
+                vec![facts.player.0, facts.player.1, 0]
             }
             "ENTITY::ATTACH_ENTITY_TO_ENTITY" => {
-                let mut c = vec![
-                    facts.weapon_entity.0, facts.weapon_entity.1,
-                    facts.pet.0, facts.pet.1, facts.bone as u64,
-                ];
-                c.extend(facts.offset_x100.iter().map(|v| *v as u64));
-                c
+                attach_entity_cells(facts.weapon_entity, facts.pet, facts.bone as u64, &facts.offset_x100)
             }
-            "ENTITY::DETACH_ENTITY" => {
-                let mut c = vec![facts.weapon_entity.0, facts.weapon_entity.1];
-                c.extend(facts.detach_offset_x100.iter().map(|v| *v as u64));
-                c
+            "ENTITY::DETACH_ENTITY" => detach_entity_cells(facts.weapon_entity),
+            "WEAPON::SET_CURRENT_PED_WEAPON" => {
+                set_current_weapon_cells(facts.player, facts.weapon)
+            }
+            "WEAPON::SET_PED_AMMO_BY_TYPE" => {
+                set_ped_ammo_cells(facts.player, facts.weapon, facts.ammo)
             }
             _ => return None,
         };
@@ -148,15 +231,7 @@ pub fn build_plan(cfg: &HandoverConfig, facts: &WeaponFacts) -> Option<WeaponCal
 }
 
 fn emit_new(state: &HandoverState, from: usize) -> String {
-    let mut joined = String::new();
-    for line in &state.logs[from..] {
-        log_line(line);
-        if !joined.is_empty() {
-            joined.push('\n');
-        }
-        joined.push_str(line);
-    }
-    joined
+    state.logs[from..].join("\n")
 }
 
 fn facts_from_state(cfg: &HandoverConfig, state: &HandoverState) -> WeaponFacts {
@@ -204,7 +279,81 @@ impl WeaponHost {
         Some(plan)
     }
 
+    /// Read the player's current weapon through the corrected 1.0.2.1 chain.
+    /// `GET_CURRENT_PED_WEAPON` fills the hash out-cell; `GET_SELECTED_PED_WEAPON` (ret=uint) is
+    /// the fallback when nothing is equipped; ammo comes from `GET_PED_AMMO_BY_TYPE` (ret=int);
+    /// the weapon object is `GET_WEAPON_OBJECT_FROM_PED` (ret=entity) or the entity index.
+    pub fn read_weapon(&self, player: (u64, u64)) -> WeaponSnapshot {
+        let invoke = self.invoke;
+        let mut cur = AlignedScalarCell::default();
+        let mut extra = AlignedScalarCell::default();
+        let cells = get_current_weapon_cells(player, &mut cur, &mut extra);
+        if invoke(WEAPON::GET_CURRENT_PED_WEAPON, &cells).is_none() {
+            return WeaponSnapshot::default();
+        }
+        let selected = invoke(WEAPON::GET_SELECTED_PED_WEAPON, &[player.0, player.1])
+            .map(|r| r.u64(0))
+            .unwrap_or(0);
+        let weapon = if cur.0 != 0 { cur.0 } else { selected };
+        if weapon == 0 {
+            return WeaponSnapshot::default();
+        }
+        let ammo = invoke(WEAPON::GET_PED_AMMO_BY_TYPE, &[player.0, player.1, weapon])
+            .map(|r| r.i32(0))
+            .unwrap_or(0);
+        let mut weapon_entity = invoke(WEAPON::GET_WEAPON_OBJECT_FROM_PED, &[player.0, player.1])
+            .map(|r| {
+                let e = r.entity();
+                (e.a, e.b)
+            })
+            .unwrap_or((0, 0));
+        if weapon_entity == (0, 0) {
+            weapon_entity = invoke(
+                WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX,
+                &[player.0, player.1, 0],
+            )
+            .map(|r| {
+                let e = r.entity();
+                (e.a, e.b)
+            })
+            .unwrap_or((0, 0));
+        }
+        WeaponSnapshot { weapon, ammo, weapon_entity }
+    }
+
+    /// Dispatch `ATTACH_ENTITY_TO_ENTITY` for an observed weapon object and advance to `Carry`.
+    fn attach_entity(
+        &mut self,
+        attached: (u64, u64),
+        pet: (u64, u64),
+        now_ms: u64,
+        state: &mut HandoverState,
+    ) -> String {
+        let before = state.logs.len();
+        let cfg = self.cfg.clone();
+        let invoke = self.invoke;
+        if attached == (0, 0) {
+            self.last_reason = "attach_failed";
+            state.fail(self.last_reason);
+            return emit_new(state, before);
+        }
+        let cells = attach_entity_cells(attached, pet, cfg.bone as u64, &cfg.offset_x100);
+        // `ATTACH_ENTITY_TO_ENTITY` has ret=null: VISE_OK (`Some`) is the success signal.
+        match invoke(ENTITY::ATTACH_ENTITY_TO_ENTITY, &cells) {
+            Some(_) => {
+                self.last_reason = "ready";
+                state.on_attached(&cfg, attached, true, now_ms);
+            }
+            None => {
+                self.last_reason = "attach_failed";
+                state.fail(self.last_reason);
+            }
+        }
+        emit_new(state, before)
+    }
+
     /// Capability gate / empty weapon check / `Idle -> Fetch`, then confirmed attach chain.
+    /// Reads the weapon through the corrected native chain after the signature gate.
     pub fn begin<S: CapabilityState + ?Sized>(
         &mut self,
         caps: &S,
@@ -236,52 +385,74 @@ impl WeaponHost {
             state.fail(self.last_reason);
             return emit_new(state, before);
         }
-
-        let invoke = self.invoke;
-        let mut cur_weapon = AlignedScalarCell::default();
-        let mut selected_weapon = AlignedScalarCell::default();
-        let mut ammo_cell = AlignedScalarCell::default();
-        let mut weapon_ent = AlignedEntityCell::default();
-        let mut object_ent = AlignedEntityCell::default();
-        let read_calls = [
-            (WEAPON::GET_CURRENT_PED_WEAPON, vec![player.0, player.1, out_ptr(&mut cur_weapon)]),
-            (WEAPON::GET_SELECTED_PED_WEAPON, vec![player.0, player.1, out_ptr(&mut selected_weapon)]),
-            (WEAPON::GET_PED_AMMO_BY_TYPE, vec![player.0, player.1, selected_weapon.0, out_ptr(&mut ammo_cell)]),
-            (WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX, vec![player.0, player.1, out_ptr(&mut weapon_ent)]),
-            (WEAPON::GET_WEAPON_OBJECT_FROM_PED, vec![player.0, player.1, out_ptr(&mut object_ent)]),
-        ];
-        for (hash, cells) in &read_calls {
-            if invoke(*hash, cells).is_none() {
-                self.last_reason = "no_weapon";
-                state.fail(self.last_reason);
-                return emit_new(state, before);
-            }
-        }
-        if cur_weapon.0 == 0 {
+        let read = self.read_weapon(player);
+        if read.weapon == 0 {
             self.last_reason = "no_weapon";
             state.fail(self.last_reason);
             return emit_new(state, before);
         }
-        let attached = if object_ent.pair() != (0, 0) { object_ent.pair() } else { weapon_ent.pair() };
-        if attached == (0, 0) {
-            self.last_reason = "attach_failed";
+        let attached = if read.weapon_entity != (0, 0) { read.weapon_entity } else { state.weapon_entity };
+        let _ = self.attach_entity(attached, pet, now_ms, state);
+        emit_new(state, before)
+    }
+
+    /// Live entry for a key edge: capability gate (pure), signature/whitelist gate, one real
+    /// weapon read, then `Idle -> Fetch -> Carry`. Never re-reads after the single read and never
+    /// creates a ghost weapon when the read yields hash 0 or no weapon object entity.
+    pub fn begin_live<S: CapabilityState + ?Sized>(
+        &mut self,
+        caps: &S,
+        species: &str,
+        uid: &str,
+        pet: (u64, u64),
+        player: (u64, u64),
+        now_ms: u64,
+        state: &mut HandoverState,
+    ) -> String {
+        self.last_reason = "none";
+        if state.phase != HandoverPhase::Idle {
+            return String::new();
+        }
+        let before = state.logs.len();
+        let cfg = self.cfg.clone();
+        let decision = capability::allow(caps, species, Action::FetchWeapon);
+        if !decision.allowed {
+            let _ = state.begin(
+                caps, &cfg, species, uid, WeaponSnapshot::default(), pet, player, now_ms,
+            );
+            self.last_reason = state.reason;
+            return emit_new(state, before);
+        }
+        let unknown = cfg.native_calls.iter().any(|s| resolve_weapon_native(s).is_none());
+        if !cfg.signature_confirmed || unknown {
+            let reason = if unknown { "unknown_symbol" } else { "signature_unconfirmed" };
+            self.last_reason = reason;
+            state.reset();
+            state.uid = uid.to_string();
+            state.species = species.to_string();
+            state.pet = pet;
+            state.player = player;
+            state.fail(reason);
+            return emit_new(state, before);
+        }
+        let snapshot = self.read_weapon(player);
+        if !snapshot.usable() {
+            let _ = state.begin(
+                caps, &cfg, species, uid, WeaponSnapshot::default(), pet, player, now_ms,
+            );
+            self.last_reason = "no_weapon";
+            return emit_new(state, before);
+        }
+        if !state.begin(caps, &cfg, species, uid, snapshot, pet, player, now_ms) {
+            self.last_reason = state.reason;
+            return emit_new(state, before);
+        }
+        let facts = facts_from_state(&cfg, state);
+        if self.make_plan(&facts).is_none() {
             state.fail(self.last_reason);
             return emit_new(state, before);
         }
-        let attach_cells = vec![
-            attached.0, attached.1, pet.0, pet.1, cfg.bone as u64,
-            cfg.offset_x100[0] as u64, cfg.offset_x100[1] as u64, cfg.offset_x100[2] as u64,
-        ];
-        match invoke(ENTITY::ATTACH_ENTITY_TO_ENTITY, &attach_cells) {
-            Some(r) if r.bool(0) => {
-                self.last_reason = "ready";
-                state.on_attached(&cfg, attached, true, now_ms);
-            }
-            _ => {
-                self.last_reason = "attach_failed";
-                state.fail(self.last_reason);
-            }
-        }
+        let _ = self.attach_entity(snapshot.weapon_entity, pet, now_ms, state);
         emit_new(state, before)
     }
 
@@ -293,7 +464,23 @@ impl WeaponHost {
         emit_new(state, before)
     }
 
-    /// Confirmed detach + player receive chain; `Carry -> Done` only on real success.
+    /// Player-to-pet distance in centimetres via `ENTITY::GET_ENTITY_COORDS` (args=3).
+    pub fn distance_cm(&self, a: (u64, u64), b: (u64, u64)) -> f32 {
+        let invoke = self.invoke;
+        let ca = invoke(ENTITY::GET_ENTITY_COORDS, &entity_coords_cells(a)).map(|r| r.vec3());
+        let cb = invoke(ENTITY::GET_ENTITY_COORDS, &entity_coords_cells(b)).map(|r| r.vec3());
+        match (ca, cb) {
+            (Some(a), Some(b)) => {
+                let dx = a.0 - b.0;
+                let dy = a.1 - b.1;
+                let dz = a.2 - b.2;
+                (dx * dx + dy * dy + dz * dz).sqrt() * CM_PER_M
+            }
+            _ => f32::INFINITY,
+        }
+    }
+
+    /// Confirmed detach + player receive chain; `Carry -> Done` only on real dispatch success.
     pub fn deliver(&mut self, now_ms: u64, state: &mut HandoverState) -> String {
         let before = state.logs.len();
         if state.phase != HandoverPhase::Carry {
@@ -318,30 +505,40 @@ impl WeaponHost {
         let weapon = state.weapon;
         let ammo = state.ammo;
         let player = state.player;
-        let detach_cells = vec![
-            state.attached_entity.0, state.attached_entity.1,
-            cfg.detach_offset_x100[0] as u64,
-            cfg.detach_offset_x100[1] as u64,
-            cfg.detach_offset_x100[2] as u64,
-        ];
         let chain = [
-            (ENTITY::DETACH_ENTITY, detach_cells),
-            (WEAPON::SET_CURRENT_PED_WEAPON, vec![player.0, player.1, weapon, ammo as u64]),
-            (WEAPON::SET_PED_AMMO_BY_TYPE, vec![player.0, player.1, weapon, ammo as u64]),
+            (ENTITY::DETACH_ENTITY, detach_entity_cells(state.attached_entity)),
+            (WEAPON::SET_CURRENT_PED_WEAPON, set_current_weapon_cells(player, weapon)),
+            (WEAPON::SET_PED_AMMO_BY_TYPE, set_ped_ammo_cells(player, weapon, ammo)),
         ];
         for (hash, cells) in &chain {
-            match invoke(*hash, cells) {
-                Some(r) if r.bool(0) => {}
-                _ => {
-                    self.last_reason = "deliver_timeout";
-                    state.fail(self.last_reason);
-                    return emit_new(state, before);
-                }
+            // All three are void natives (ret=null): VISE_OK dispatch is the success signal.
+            if invoke(*hash, cells).is_none() {
+                self.last_reason = "deliver_timeout";
+                state.fail(self.last_reason);
+                return emit_new(state, before);
             }
         }
         self.last_reason = "ready";
         state.finish_deliver(&cfg, player, ammo, true, now_ms);
         emit_new(state, before)
+    }
+
+    /// Return an attached weapon to the player without the state machine (disable cleanup).
+    pub fn release_entity(
+        &self,
+        attached: (u64, u64),
+        player: (u64, u64),
+        weapon: u64,
+        ammo: i32,
+    ) -> bool {
+        let invoke = self.invoke;
+        if invoke(ENTITY::DETACH_ENTITY, &detach_entity_cells(attached)).is_none() {
+            return false;
+        }
+        if invoke(WEAPON::SET_CURRENT_PED_WEAPON, &set_current_weapon_cells(player, weapon)).is_none() {
+            return false;
+        }
+        invoke(WEAPON::SET_PED_AMMO_BY_TYPE, &set_ped_ammo_cells(player, weapon, ammo)).is_some()
     }
 }
 
@@ -354,7 +551,7 @@ mod tests {
     thread_local! {
         static RECORDED: RefCell<Vec<(u64, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
         static FAIL_AT: RefCell<Option<u64>> = const { RefCell::new(None) };
-        static FALSE_AT: RefCell<Option<u64>> = const { RefCell::new(None) };
+        static CUR_WEAPON: RefCell<u64> = const { RefCell::new(0x123456789ABCDEF0) };
     }
 
     fn recorder(id: u64, args: &[u64]) -> Option<NativeResult> {
@@ -362,40 +559,44 @@ mod tests {
         if FAIL_AT.with(|f| *f.borrow()) == Some(id) {
             return None;
         }
-        if FALSE_AT.with(|f| *f.borrow()) == Some(id) {
-            return Some(NativeResult::from_vise_returns(&[0, 0, 0, 0]));
-        }
-        // SAFETY: the candidate out-pointers are caller-owned 16-byte aligned stack cells
-        // (`AlignedScalarCell` / `AlignedEntityCell`) that stay live for this call.
-        unsafe {
-            let cell = |idx: usize| -> Option<*mut u64> {
-                args.get(idx).copied().filter(|p| *p != 0).map(|p| p as *mut u64)
-            };
-            match id {
-                WEAPON::GET_CURRENT_PED_WEAPON | WEAPON::GET_SELECTED_PED_WEAPON => {
-                    if let Some(p) = cell(2) { *p = 0x123456789ABCDEF0; }
+        match id {
+            WEAPON::GET_CURRENT_PED_WEAPON => {
+                let hash = CUR_WEAPON.with(|w| *w.borrow());
+                if let Some(p) = args.get(2).copied().filter(|p| *p != 0) {
+                    // SAFETY: caller-owned 16-byte aligned stack cell lives across the call.
+                    unsafe { *(p as *mut u64) = hash; }
                 }
-                WEAPON::GET_PED_AMMO_BY_TYPE => {
-                    if let Some(p) = cell(3) { *p = 30; }
+                if let Some(p) = args.get(3).copied().filter(|p| *p != 0) {
+                    // SAFETY: second caller-owned aligned scalar cell.
+                    unsafe { *(p as *mut u64) = 30; }
                 }
-                WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX
-                | WEAPON::GET_WEAPON_OBJECT_FROM_PED => {
-                    if let Some(p) = cell(2) { *p = 11; *p.add(1) = 22; }
-                }
-                _ => {}
+                Some(NativeResult::from_vise_returns(&[1, 0, 0, 0]))
             }
+            WEAPON::GET_SELECTED_PED_WEAPON => {
+                Some(NativeResult::from_vise_returns(&[CUR_WEAPON.with(|w| *w.borrow()), 0, 0, 0]))
+            }
+            WEAPON::GET_PED_AMMO_BY_TYPE => Some(NativeResult::from_vise_returns(&[30, 0, 0, 0])),
+            WEAPON::GET_WEAPON_OBJECT_FROM_PED
+            | WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX => {
+                Some(NativeResult::from_vise_returns(&[11, 22, 0, 0]))
+            }
+            ENTITY::GET_ENTITY_COORDS => Some(NativeResult::from_vise_returns(&[0, 0, 0, 0])),
+            _ => Some(NativeResult::from_vise_returns(&[1, 0, 0, 0])),
         }
-        Some(NativeResult::from_vise_returns(&[1, 0, 0, 0]))
     }
 
     fn reset() {
         RECORDED.with(|r| r.borrow_mut().clear());
         FAIL_AT.with(|f| *f.borrow_mut() = None);
-        FALSE_AT.with(|f| *f.borrow_mut() = None);
+        CUR_WEAPON.with(|w| *w.borrow_mut() = 0x123456789ABCDEF0);
+    }
+
+    fn recorded() -> Vec<(u64, Vec<u64>)> {
+        RECORDED.with(|r| r.borrow().clone())
     }
 
     fn recorded_hashes() -> Vec<u64> {
-        RECORDED.with(|r| r.borrow().iter().map(|(id, _)| *id).collect())
+        recorded().iter().map(|(id, _)| *id).collect()
     }
 
     fn confirmed_cfg() -> HandoverConfig {
@@ -419,15 +620,6 @@ mod tests {
             offset_x100: [0, 0, 0],
             detach_offset_x100: [0, -100, 0],
         }
-    }
-
-    fn ok_chain() -> [String; 4] {
-        [
-            "interact: handover begin uid=u1 weapon=0x123456789ABCDEF0 ammo=30".into(),
-            "interact: handover attached ent=11,22 bone=0".into(),
-            "interact: handover delivered to=5,6 ammo=30".into(),
-            "interact: handover done ok=1".into(),
-        ]
     }
 
     #[test]
@@ -459,19 +651,54 @@ mod tests {
     }
 
     #[test]
-    fn plan_follows_config_order_and_declares_no_assumed_signature() {
+    fn plan_follows_config_order_and_matches_nativedb_args() {
         let cfg = HandoverConfig::embedded();
         let plan = build_plan(&cfg, &facts()).unwrap();
-        assert!(!plan.confirmed);
+        assert!(plan.confirmed);
         assert_eq!(plan.calls.iter().map(|c| c.symbol).collect::<Vec<_>>(), WEAPON_SYMBOL_ORDER);
         assert_eq!(plan.calls.len(), 9);
-        assert_eq!(plan.calls[5].cells[4], 0, "bone from config, unconfirmed slot layout");
+        for (i, call) in plan.calls.iter().enumerate() {
+            assert_eq!(call.cells.len(), WEAPON_SYMBOL_ARGS[i],
+                "{} cells must equal nativedb args", call.symbol);
+        }
+        let attach = &plan.calls[5].cells;
+        assert_eq!(attach[4], 0, "bone from config");
+        assert_eq!(&attach[7..9], &[0u64, 0], "zero rotation vector3");
+        assert_eq!(&attach[9..13], &[1, 1, 1, 0], "attach bool toggles");
+        assert_eq!(attach[13], ATTACH_VERTEX);
+        assert_eq!(plan.calls[6].cells, vec![11, 22, 0, 1], "detach entity + two bools");
+        assert_eq!(plan.calls[7].cells.len(), 8);
+        assert_eq!(plan.calls[8].cells, vec![5, 6, snap().weapon, 30, 0]);
+    }
+
+    #[test]
+    fn cell_builders_match_nativedb_args_and_vector_packing() {
+        let mut a = AlignedScalarCell::default();
+        let mut b = AlignedScalarCell::default();
+        let cur = get_current_weapon_cells((5, 6), &mut a, &mut b);
+        assert_eq!(cur.len(), 5);
+        assert_eq!(cur[0], 5);
+        assert_eq!(cur[1], 6);
+        assert_ne!(cur[2], 0);
+        assert_ne!(cur[3], 0);
+        assert_eq!(cur[4], 0);
+        let attach = attach_entity_cells((11, 22), (3, 4), 4096, &[100, -50, 0]);
+        assert_eq!(attach.len(), 14);
+        assert_eq!(&attach[0..5], &[11, 22, 3, 4, 4096]);
+        assert_eq!(attach[5], 1.0_f32.to_bits() as u64 | ((-0.5_f32).to_bits() as u64) << 32);
+        assert_eq!(attach[6], 0.0_f32.to_bits() as u64);
+        assert_eq!(detach_entity_cells((11, 22)), vec![11, 22, 0, 1]);
+        assert_eq!(set_current_weapon_cells((5, 6), 99).len(), 8);
+        assert_eq!(set_ped_ammo_cells((5, 6), 99, 30), vec![5, 6, 99, 30, 0]);
+        assert_eq!(entity_coords_cells((5, 6)), vec![5, 6, 1]);
     }
 
     #[test]
     fn unconfirmed_signature_never_invokes_a_native() {
         reset();
-        let mut host = WeaponHost::with_config(HandoverConfig::embedded(), recorder);
+        let mut cfg = HandoverConfig::embedded();
+        cfg.signature_confirmed = false;
+        let mut host = WeaponHost::with_config(cfg, recorder);
         let mut state = HandoverState::new();
         let line = host.begin(&CapabilityTable::embedded(), "dog", "u1", (3, 4), (5, 6),
             snap(), 1000, &mut state);
@@ -514,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_chain_emits_four_design_lines_and_calls_nine_named_symbols() {
+    fn confirmed_chain_emits_four_design_lines_and_calls_corrected_named_symbols() {
         reset();
         let mut host = WeaponHost::with_config(confirmed_cfg(), recorder);
         let mut state = HandoverState::new();
@@ -525,26 +752,40 @@ mod tests {
             interact: handover attached ent=11,22 bone=0");
         assert_eq!(d, "interact: handover delivered to=5,6 ammo=30\n\
             interact: handover done ok=1");
-        assert_eq!(state.logs, ok_chain());
+        assert_eq!(state.logs, [
+            "interact: handover begin uid=u1 weapon=0x123456789ABCDEF0 ammo=30",
+            "interact: handover attached ent=11,22 bone=0",
+            "interact: handover delivered to=5,6 ammo=30",
+            "interact: handover done ok=1",
+        ]);
         assert!(state.done_ok());
         assert!(!state.done_ok_without_delivered());
         assert_eq!(recorded_hashes(), vec![
             WEAPON::GET_CURRENT_PED_WEAPON,
             WEAPON::GET_SELECTED_PED_WEAPON,
             WEAPON::GET_PED_AMMO_BY_TYPE,
-            WEAPON::GET_CURRENT_PED_WEAPON_ENTITY_INDEX,
             WEAPON::GET_WEAPON_OBJECT_FROM_PED,
             ENTITY::ATTACH_ENTITY_TO_ENTITY,
             ENTITY::DETACH_ENTITY,
             WEAPON::SET_CURRENT_PED_WEAPON,
             WEAPON::SET_PED_AMMO_BY_TYPE,
         ]);
+        let calls = recorded();
+        let len_of = |id: u64| calls.iter().find(|(h, _)| *h == id).map(|(_, a)| a.len()).unwrap();
+        assert_eq!(len_of(WEAPON::GET_CURRENT_PED_WEAPON), 5);
+        assert_eq!(len_of(WEAPON::GET_SELECTED_PED_WEAPON), 2);
+        assert_eq!(len_of(WEAPON::GET_PED_AMMO_BY_TYPE), 3);
+        assert_eq!(len_of(WEAPON::GET_WEAPON_OBJECT_FROM_PED), 2);
+        assert_eq!(len_of(ENTITY::ATTACH_ENTITY_TO_ENTITY), 14);
+        assert_eq!(len_of(ENTITY::DETACH_ENTITY), 4);
+        assert_eq!(len_of(WEAPON::SET_CURRENT_PED_WEAPON), 8);
+        assert_eq!(len_of(WEAPON::SET_PED_AMMO_BY_TYPE), 5);
     }
 
     #[test]
     fn attach_failure_reports_attach_failed_and_never_delivers() {
         reset();
-        FALSE_AT.with(|f| *f.borrow_mut() = Some(ENTITY::ATTACH_ENTITY_TO_ENTITY));
+        FAIL_AT.with(|f| *f.borrow_mut() = Some(ENTITY::ATTACH_ENTITY_TO_ENTITY));
         let mut host = WeaponHost::with_config(confirmed_cfg(), recorder);
         let mut state = HandoverState::new();
         host.begin(&CapabilityTable::embedded(), "dog", "u1", (3, 4), (5, 6), snap(), 1000, &mut state);
@@ -597,5 +838,98 @@ mod tests {
         assert_eq!(line, "interact: handover fail uid=u1 reason=deliver_timeout");
         assert_eq!(recorded_hashes().len(), calls_after_begin);
         assert!(!state.done_ok());
+    }
+
+    #[test]
+    fn begin_live_reads_once_then_attaches_and_delivers() {
+        reset();
+        let mut host = WeaponHost::with_config(confirmed_cfg(), recorder);
+        let mut state = HandoverState::new();
+        let b = host.begin_live(&CapabilityTable::embedded(), "dog", "u1", (3, 4), (5, 6), 1000, &mut state);
+        assert_eq!(b, "interact: handover begin uid=u1 weapon=0x123456789ABCDEF0 ammo=30\n\
+            interact: handover attached ent=11,22 bone=0");
+        assert_eq!(recorded_hashes(), vec![
+            WEAPON::GET_CURRENT_PED_WEAPON,
+            WEAPON::GET_SELECTED_PED_WEAPON,
+            WEAPON::GET_PED_AMMO_BY_TYPE,
+            WEAPON::GET_WEAPON_OBJECT_FROM_PED,
+            ENTITY::ATTACH_ENTITY_TO_ENTITY,
+        ]);
+        let d = host.deliver(2000, &mut state);
+        assert_eq!(d, "interact: handover delivered to=5,6 ammo=30\n\
+            interact: handover done ok=1");
+        assert!(state.done_ok());
+    }
+
+    #[test]
+    fn begin_live_empty_weapon_never_attaches_or_creates_ghost() {
+        reset();
+        CUR_WEAPON.with(|w| *w.borrow_mut() = 0);
+        let mut host = WeaponHost::with_config(confirmed_cfg(), recorder);
+        let mut state = HandoverState::new();
+        let line = host.begin_live(&CapabilityTable::embedded(), "dog", "u1", (3, 4), (5, 6), 1000, &mut state);
+        assert_eq!(line, "interact: handover fail uid=u1 reason=no_weapon");
+        assert!(!recorded_hashes().contains(&ENTITY::ATTACH_ENTITY_TO_ENTITY));
+        assert!(!recorded_hashes().contains(&WEAPON::SET_CURRENT_PED_WEAPON));
+        assert_eq!(state.weapon, 0);
+        assert_eq!(state.phase, HandoverPhase::Fail);
+    }
+
+    #[test]
+    fn begin_live_capability_denied_and_unconfirmed_call_no_native() {
+        reset();
+        let mut host = WeaponHost::with_config(confirmed_cfg(), recorder);
+        let mut state = HandoverState::new();
+        let line = host.begin_live(&CapabilityTable::embedded(), "cat", "u1", (3, 4), (5, 6), 1000, &mut state);
+        assert!(line.starts_with("capability: denied species=cat action=fetch_weapon"));
+        assert!(recorded_hashes().is_empty());
+
+        reset();
+        let mut cfg = HandoverConfig::embedded();
+        cfg.signature_confirmed = false;
+        let mut host = WeaponHost::with_config(cfg, recorder);
+        let mut state = HandoverState::new();
+        let line = host.begin_live(&CapabilityTable::embedded(), "dog", "u1", (3, 4), (5, 6), 1000, &mut state);
+        assert_eq!(line, "interact: handover fail uid=u1 reason=signature_unconfirmed");
+        assert!(recorded_hashes().is_empty());
+    }
+
+    #[test]
+    fn release_entity_detaches_and_returns_weapon() {
+        reset();
+        let host = WeaponHost::with_config(confirmed_cfg(), recorder);
+        assert!(host.release_entity((11, 22), (5, 6), snap().weapon, 30));
+        assert_eq!(recorded_hashes(), vec![
+            ENTITY::DETACH_ENTITY,
+            WEAPON::SET_CURRENT_PED_WEAPON,
+            WEAPON::SET_PED_AMMO_BY_TYPE,
+        ]);
+        reset();
+        FAIL_AT.with(|f| *f.borrow_mut() = Some(ENTITY::DETACH_ENTITY));
+        assert!(!host.release_entity((11, 22), (5, 6), snap().weapon, 30));
+    }
+
+    #[test]
+    fn distance_cm_uses_entity_coords_with_three_cell_args() {
+        thread_local! {
+            static COORDS: RefCell<Vec<(u64, u64, u64)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn coords_rec(id: u64, args: &[u64]) -> Option<NativeResult> {
+            if id == ENTITY::GET_ENTITY_COORDS {
+                COORDS.with(|c| c.borrow_mut().push((args[0], args[1], args.len() as u64)));
+                let (x, y, z): (f32, f32, f32) = if args[0] == 3 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    (2.0, 0.0, 0.0)
+                };
+                let lo = x.to_bits() as u64 | ((y.to_bits() as u64) << 32);
+                return Some(NativeResult::from_vise_returns(&[lo, z.to_bits() as u64, 0, 0]));
+            }
+            Some(NativeResult::from_vise_returns(&[1, 0, 0, 0]))
+        }
+        let host = WeaponHost::with_config(confirmed_cfg(), coords_rec);
+        let d = host.distance_cm((3, 4), (5, 6));
+        assert!((d - 200.0).abs() < 0.01, "2 m = 200 cm, got {d}");
+        COORDS.with(|c| assert!(c.borrow().iter().all(|(_, _, len)| *len == 3)));
     }
 }

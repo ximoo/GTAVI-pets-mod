@@ -3,7 +3,8 @@
   "timing": {
     "attach_timeout_ms": 1500,
     "carry_timeout_ms": 6000,
-    "deliver_timeout_ms": 6000
+    "deliver_timeout_ms": 6000,
+    "deliver_distance_cm": 250
   },
   "attachment": {
     "bone": 0,
@@ -11,7 +12,7 @@
     "detach_offset_x100": [0, -100, 0]
   },
   "native_chain": {
-    "signature_confirmed": false,
+    "signature_confirmed": true,
     "calls": [
       "WEAPON::GET_CURRENT_PED_WEAPON",
       "WEAPON::GET_SELECTED_PED_WEAPON",

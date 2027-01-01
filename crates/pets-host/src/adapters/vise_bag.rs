@@ -13,7 +13,7 @@ use pets_core::api::legacy::bag::{
     self, BagConfig, BagState, BagStep, DropSite,
 };
 use pets_core::api::legacy::capability::CapabilityState;
-use pets_core::api::legacy::clearance::{ClearanceProbe, ClearanceThresholds};
+use pets_core::api::legacy::clearance::{ClearanceProbe, ClearanceThresholds, CM_PER_M};
 use pets_native::NativeResult;
 
 use crate::log_line;
@@ -25,6 +25,57 @@ pub const BAG_SYMBOL_ORDER: [&str; 2] = [
     "ENTITY::ATTACH_ENTITY_TO_ENTITY",
     "ENTITY::DETACH_ENTITY",
 ];
+
+/// Total VM cell counts per declared symbol (`args` in the 1.0.2.1 nativedb).
+pub const BAG_SYMBOL_ARGS: [usize; 2] = [14, 4];
+
+/// `ATTACH_ENTITY_TO_ENTITY` boolean toggles (p9, useSoftPinning, collision, isPed) and vertex.
+/// Structural defaults; semantics are not behaviour-verified on target.
+const ATTACH_TOGGLES: [u64; 4] = [1, 1, 1, 0];
+const ATTACH_VERTEX: u64 = 0;
+
+/// `DETACH_ENTITY` boolean toggles (applyVelocity, collideWithWorld).
+const DETACH_VELOCITY: u64 = 0;
+const DETACH_COLLIDE: u64 = 1;
+
+fn push_vec3_x100(cells: &mut Vec<u64>, v: &[i64; 3]) {
+    let x = v[0] as f32 / CM_PER_M;
+    let y = v[1] as f32 / CM_PER_M;
+    let z = v[2] as f32 / CM_PER_M;
+    cells.push(x.to_bits() as u64 | ((y.to_bits() as u64) << 32));
+    cells.push(z.to_bits() as u64);
+}
+
+fn push_vec3_f32(cells: &mut Vec<u64>, x: f32, y: f32, z: f32) {
+    cells.push(x.to_bits() as u64 | ((y.to_bits() as u64) << 32));
+    cells.push(z.to_bits() as u64);
+}
+
+/// `ENTITY::ATTACH_ENTITY_TO_ENTITY` — args=14: entity(2), entity(2), int bone(1),
+/// vector3 pos(2), vector3 rot(2), 4 bools(4), int vertex(1).
+pub fn attach_entity_cells(
+    bag_ent: (u64, u64),
+    pet_ent: (u64, u64),
+    bone: u64,
+    offset_x100: &[i64; 3],
+) -> Vec<u64> {
+    let mut c = Vec::with_capacity(14);
+    c.push(bag_ent.0);
+    c.push(bag_ent.1);
+    c.push(pet_ent.0);
+    c.push(pet_ent.1);
+    c.push(bone);
+    push_vec3_x100(&mut c, offset_x100);
+    push_vec3_f32(&mut c, 0.0, 0.0, 0.0);
+    c.extend_from_slice(&ATTACH_TOGGLES);
+    c.push(ATTACH_VERTEX);
+    c
+}
+
+/// `ENTITY::DETACH_ENTITY` — args=4: entity(2), bool(1), bool(1).
+pub fn detach_entity_cells(bag_ent: (u64, u64)) -> Vec<u64> {
+    vec![bag_ent.0, bag_ent.1, DETACH_VELOCITY, DETACH_COLLIDE]
+}
 
 fn production_invoke(id: u64, args: &[u64]) -> Option<NativeResult> {
     let (status, result) = crate::vise_native_status(id, args);
@@ -64,19 +115,14 @@ pub fn build_plan(
     bone: u64,
     drop: &DropSite,
 ) -> Option<BagCallPlan> {
+    let _ = drop;
     let mut calls = Vec::with_capacity(cfg.native_calls.len());
     for declared in &cfg.native_calls {
         let (symbol, hash) = resolve_bag_native(declared)?;
         let cells = if symbol == BAG_SYMBOL_ORDER[0] {
-            vec![bag_ent.0, bag_ent.1, pet_ent.0, pet_ent.1, bone]
+            attach_entity_cells(bag_ent, pet_ent, bone, &cfg.attach_offset_x100)
         } else {
-            vec![
-                bag_ent.0,
-                bag_ent.1,
-                drop.pos.x.to_bits() as u64,
-                drop.pos.y.to_bits() as u64,
-                drop.pos.z.to_bits() as u64,
-            ]
+            detach_entity_cells(bag_ent)
         };
         calls.push(BagCall { symbol, hash, cells });
     }
@@ -138,14 +184,9 @@ impl BagHost {
             .find(|c| c.symbol == BAG_SYMBOL_ORDER[0])
             .expect("declared plan contains attach call");
         let invoke = self.invoke;
-        let Some(result) = invoke(attach.hash, &attach.cells) else {
+        // `ATTACH_ENTITY_TO_ENTITY` has ret=null: VISE_OK (`Some`) is the success signal.
+        if invoke(attach.hash, &attach.cells).is_none() {
             self.last_reason = "native_call_failed";
-            let step = state.fail(self.last_reason);
-            log_line(&format!("bag: attach rejected reason={}", self.last_reason));
-            return step;
-        };
-        if !result.bool(0) {
-            self.last_reason = "attach_failed";
             let step = state.fail(self.last_reason);
             log_line(&format!("bag: attach rejected reason={}", self.last_reason));
             return step;
@@ -222,15 +263,9 @@ impl BagHost {
             .find(|c| c.symbol == BAG_SYMBOL_ORDER[1])
             .expect("declared plan contains detach call");
         let invoke = self.invoke;
-        let Some(result) = invoke(detach.hash, &detach.cells) else {
+        // `DETACH_ENTITY` has ret=null: VISE_OK (`Some`) is the success signal.
+        if invoke(detach.hash, &detach.cells).is_none() {
             self.last_reason = "native_call_failed";
-            let mut step = state.fail(self.last_reason);
-            step.logs.push(bag::log_detached(drop.pos, false));
-            log_line(&step.logs[0]);
-            return step;
-        };
-        if !result.bool(0) {
-            self.last_reason = "detach_failed";
             let mut step = state.fail(self.last_reason);
             step.logs.push(bag::log_detached(drop.pos, false));
             log_line(&step.logs[0]);
@@ -358,25 +393,33 @@ mod tests {
     }
 
     #[test]
-    fn plan_follows_config_order_and_declares_no_assumed_signature() {
+    fn plan_follows_config_order_and_matches_nativedb_args() {
         let cfg = BagConfig::embedded();
         let drop = drop_site();
         let plan = build_plan(&cfg, (4097, 8194), (11, 22), 8192, &drop).unwrap();
-        assert!(!plan.confirmed);
+        assert!(plan.confirmed);
         assert_eq!(plan.calls.len(), 2);
         assert_eq!(plan.calls.iter().map(|c| c.symbol).collect::<Vec<_>>(), BAG_SYMBOL_ORDER);
         assert_eq!(plan.calls[0].hash, ATTACH_ENTITY_TO_ENTITY);
-        assert_eq!(plan.calls[0].cells, vec![4097, 8194, 11, 22, 8192]);
+        assert_eq!(plan.calls[0].cells.len(), BAG_SYMBOL_ARGS[0]);
+        assert_eq!(&plan.calls[0].cells[0..5], &[4097, 8194, 11, 22, 8192]);
+        assert_eq!(&plan.calls[0].cells[7..9], &[0, 0], "zero rotation vector3");
+        assert_eq!(&plan.calls[0].cells[9..13], &[1, 1, 1, 0], "attach bool toggles");
+        assert_eq!(plan.calls[0].cells[13], 0, "attach vertex cell");
         assert_eq!(plan.calls[1].hash, DETACH_ENTITY);
-        assert_eq!(plan.calls[1].cells[0], 4097);
-        assert_eq!(plan.calls[1].cells[1], 8194);
+        assert_eq!(plan.calls[1].cells, vec![4097, 8194, 0, 1]);
+        let mut unconfirmed = cfg.clone();
+        unconfirmed.signature_confirmed = false;
+        assert!(!build_plan(&unconfirmed, (4097, 8194), (11, 22), 8192, &drop).unwrap().confirmed);
     }
 
     #[test]
     fn unconfirmed_signature_never_invokes_attach_native() {
         reset();
-        let mut host = BagHost::with_config(BagConfig::embedded(), recorder);
-        let mut st = picked(BagConfig::embedded(), 3);
+        let mut cfg = BagConfig::embedded();
+        cfg.signature_confirmed = false;
+        let mut host = BagHost::with_config(cfg.clone(), recorder);
+        let mut st = picked(cfg, 3);
         let step = host.apply_attach(&mut st, (11, 22), "spine3", 8192);
         assert_eq!(step.reason, "signature_unconfirmed");
         assert_eq!(st.phase, Phase::Fail);
@@ -388,9 +431,11 @@ mod tests {
     #[test]
     fn unconfirmed_signature_never_invokes_detach_native() {
         reset();
-        let mut host = BagHost::with_config(BagConfig::embedded(), recorder);
+        let mut cfg = BagConfig::embedded();
+        cfg.signature_confirmed = false;
+        let mut host = BagHost::with_config(cfg.clone(), recorder);
         let caps = CapabilityTable::embedded();
-        let mut st = picked(BagConfig::embedded(), 3);
+        let mut st = picked(cfg, 3);
         st.attach("spine3", true);
         let mut probe = FakeProbe::clear();
         let step = host.apply_detach(&mut probe, &caps, "dog", &mut st, &drop_site(), 3,
@@ -415,21 +460,15 @@ mod tests {
     }
 
     #[test]
-    fn attach_native_failures_never_claim_attached() {
-        for failed in [true, false] {
-            reset();
-            if failed {
-                FAIL_AT.with(|f| *f.borrow_mut() = Some(ATTACH_ENTITY_TO_ENTITY));
-            } else {
-                BOOL_FALSE_AT.with(|f| *f.borrow_mut() = Some(ATTACH_ENTITY_TO_ENTITY));
-            }
-            let mut host = BagHost::with_config(cfg_confirmed(), recorder);
-            let mut st = picked(cfg_confirmed(), 3);
-            let step = host.apply_attach(&mut st, (11, 22), "spine3", 8192);
-            assert_eq!(st.phase, Phase::Fail);
-            assert!(step.logs.is_empty());
-            assert_eq!(recorded_hashes(), vec![ATTACH_ENTITY_TO_ENTITY]);
-        }
+    fn attach_native_status_failure_never_claims_attached() {
+        reset();
+        FAIL_AT.with(|f| *f.borrow_mut() = Some(ATTACH_ENTITY_TO_ENTITY));
+        let mut host = BagHost::with_config(cfg_confirmed(), recorder);
+        let mut st = picked(cfg_confirmed(), 3);
+        let step = host.apply_attach(&mut st, (11, 22), "spine3", 8192);
+        assert_eq!(st.phase, Phase::Fail);
+        assert!(step.logs.is_empty());
+        assert_eq!(recorded_hashes(), vec![ATTACH_ENTITY_TO_ENTITY]);
     }
 
     #[test]

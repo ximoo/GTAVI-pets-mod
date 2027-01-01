@@ -115,6 +115,34 @@ impl input::Host for K9Host {
         pet::pet_cmd_roam(self);
         self.sync_from_pet();
     }
+
+    fn bird_view_toggle(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::BirdViewToggle);
+    }
+
+    fn mark_enemy(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::MarkEnemy);
+    }
+
+    fn mount_ride(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::MountRide);
+    }
+
+    fn saddle_bag(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::SaddleBag);
+    }
+
+    fn handover_weapon(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::HandoverWeapon);
+    }
+
+    fn carry_bag(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::CarryBag);
+    }
+
+    fn contraband_bring(&mut self) {
+        self.live_action(crate::adapters::live::LiveAction::ContrabandBring);
+    }
 }
 
 // ---------------------------------------------------------------------------

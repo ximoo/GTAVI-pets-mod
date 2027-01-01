@@ -11,10 +11,15 @@
     "head_bone_index": 0,
     "aim_deadzone_deg": 2,
     "script_cam_blend_frames": 6,
-    "attach_offset_cm": [0, 0, 0]
+    "attach_offset_cm": [0, 0, 0],
+    "cam_type_hash": 26379945,
+    "cam_create_bool": true,
+    "attach_bool": true,
+    "render_ease": true,
+    "declarative_snapshot_fov_deg": 60
   },
   "native_plan": {
-    "signature_confirmed": false,
+    "signature_confirmed": true,
     "enter_calls": [
       "CAMERA::CREATE_CAMERA",
       "CAMERA::ATTACH_CAM_TO_PED_BONE",
@@ -22,16 +27,17 @@
       "CAMERA::RENDER_SCRIPT_CAMS"
     ],
     "exit_calls": [
-      "CAMERA::_STOP_RENDERING_SCRIPT_CAMS_USING_BLEND",
-      "CAMERA::_SET_VIEW_MODE_FIRST_PERSON",
+      "CAMERA::STOP_RENDERING_SCRIPT_CAMS_USING_CATCH_UP",
       "CAMERA::SET_CAM_FOV",
       "CAMERA::DESTROY_CAM"
     ],
     "status_calls": [
-      "CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE",
+      "CAMERA::GET_GAMEPLAY_CAM_FOV",
       "CAMERA::IS_FIRST_PERSON_AIM_CAM_ACTIVE",
-      "CAMERA::_IS_IN_FULL_FIRST_PERSON_MODE",
-      "ENTITY::_GET_IS_BIRD"
+      "ENTITY::IS_ENTITY_DEAD",
+      "ENTITY::_GET_IS_BIRD",
+      "INTERIOR::GET_INTERIOR_FROM_ENTITY",
+      "PED::IS_PED_IN_ANY_VEHICLE"
     ]
   }
 }

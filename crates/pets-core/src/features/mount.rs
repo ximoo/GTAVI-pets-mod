@@ -30,6 +30,25 @@ pub struct MountConfig {
     pub saddlebag_attach_calls: Vec<String>,
     pub saddlebag_detach_calls: Vec<String>,
     pub saddlebag_status_calls: Vec<String>,
+    /// Bool flags passed after the ped entity to `PED::_REMOVE_PED_FROM_MOUNT(entity, bool, bool)`.
+    pub dismount_flags: [bool; 2],
+    /// Scan radius (centimetres) for a nearby whitelisted carried item at the player.
+    pub saddlebag_store_radius_cm: i64,
+    /// Allowed carried-item model hashes (decimal strings, parsed to `u64` at the call site).
+    /// Empty means "no item table": storage fails honestly with `no_item_table`, zero natives.
+    pub saddlebag_item_whitelist: Vec<String>,
+    /// Bone index for `ENTITY::ATTACH_ENTITY_TO_ENTITY(..., int bone, ...)`.
+    pub saddlebag_attach_bone: i64,
+    /// Numeric value placed into the `float` slot of `TASK::TASK_PLACE_CARRIED_ENTITY_ON_MOUNT`.
+    pub saddlebag_attach_task_offset: i64,
+    /// Local attach offset (centimetres) converted to metres for `ATTACH_ENTITY_TO_ENTITY`.
+    pub saddlebag_attach_pos_cm: [i64; 3],
+    /// Local attach rotation (centimetres-as-degrees) converted 1:100 for the rot vector.
+    pub saddlebag_attach_rot_cm: [i64; 3],
+    /// Four trailing bool flags of `ATTACH_ENTITY_TO_ENTITY`.
+    pub saddlebag_attach_flags: [bool; 4],
+    /// Trailing int of `ATTACH_ENTITY_TO_ENTITY`.
+    pub saddlebag_attach_p13: i64,
 }
 
 impl MountConfig {
@@ -57,6 +76,27 @@ impl MountConfig {
         if offset.len() != 3 {
             return Err(AssetError::SchemaMismatch);
         }
+        let bag = root.get("saddlebag").ok_or(AssetError::SchemaMismatch)?;
+        let int3 = |v: &Json, k: &str| -> Result<[i64; 3], AssetError> {
+            let a = v.array(k).ok_or(AssetError::SchemaMismatch)?;
+            if a.len() != 3 {
+                return Err(AssetError::SchemaMismatch);
+            }
+            Ok([
+                a[0].as_i64().ok_or(AssetError::SchemaMismatch)?,
+                a[1].as_i64().ok_or(AssetError::SchemaMismatch)?,
+                a[2].as_i64().ok_or(AssetError::SchemaMismatch)?,
+            ])
+        };
+        let bools = |v: &Json, k: &str, n: usize| -> Result<Vec<bool>, AssetError> {
+            let a = v.array(k).ok_or(AssetError::SchemaMismatch)?;
+            if a.len() != n {
+                return Err(AssetError::SchemaMismatch);
+            }
+            a.iter().map(|x| x.as_bool().ok_or(AssetError::SchemaMismatch)).collect()
+        };
+        let dismount_flags = bools(plan, "dismount_flags", 2)?;
+        let attach_flags = bools(bag, "attach_flags", 4)?;
         let cfg = Self {
             schema_version: MOUNT_SCHEMA_VERSION,
             exit_timeout_frames: field(state, "exit_timeout_frames")?,
@@ -76,6 +116,21 @@ impl MountConfig {
             saddlebag_attach_calls: calls(plan, "saddlebag_attach_calls")?,
             saddlebag_detach_calls: calls(plan, "saddlebag_detach_calls")?,
             saddlebag_status_calls: calls(plan, "saddlebag_status_calls")?,
+            dismount_flags: [dismount_flags[0], dismount_flags[1]],
+            saddlebag_store_radius_cm: bag.integer("store_radius_cm")
+                .ok_or(AssetError::SchemaMismatch)?,
+            saddlebag_item_whitelist: calls(bag, "item_whitelist")?,
+            saddlebag_attach_bone: bag.integer("attach_bone")
+                .ok_or(AssetError::SchemaMismatch)?,
+            saddlebag_attach_task_offset: bag.integer("attach_task_offset")
+                .ok_or(AssetError::SchemaMismatch)?,
+            saddlebag_attach_pos_cm: int3(bag, "attach_pos_cm")?,
+            saddlebag_attach_rot_cm: int3(bag, "attach_rot_cm")?,
+            saddlebag_attach_flags: [
+                attach_flags[0], attach_flags[1], attach_flags[2], attach_flags[3],
+            ],
+            saddlebag_attach_p13: bag.integer("attach_p13")
+                .ok_or(AssetError::SchemaMismatch)?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -96,10 +151,23 @@ impl MountConfig {
             || self.saddlebag_attach_calls.is_empty()
             || self.saddlebag_detach_calls.is_empty()
             || self.saddlebag_status_calls.is_empty()
+            || self.saddlebag_store_radius_cm <= 0
+            || self
+                .saddlebag_item_whitelist
+                .iter()
+                .any(|m| m.parse::<u64>().is_err())
         {
             return Err(AssetError::SchemaMismatch);
         }
         Ok(())
+    }
+
+    /// Whitelisted carried-item model hashes in declaration order (empty = no item table).
+    pub fn saddlebag_model_hashes(&self) -> Vec<u64> {
+        self.saddlebag_item_whitelist
+            .iter()
+            .filter_map(|m| m.parse::<u64>().ok())
+            .collect()
     }
 
     pub fn load_log(&self) -> String {
@@ -711,17 +779,52 @@ mod tests {
     }
 
     #[test]
-    fn embedded_config_is_declarative_and_unconfirmed() {
+    fn embedded_config_declares_confirmed_cells_and_saddlebag_policy() {
         let cfg = MountConfig::embedded();
         assert_eq!(cfg.schema_version, 1);
-        assert!(!cfg.signature_confirmed);
+        assert!(cfg.signature_confirmed, "cells are aligned with nativedb args");
         assert_eq!(cfg.exit_timeout_frames, 12);
+        assert_eq!(cfg.dismount_restore_verify_frames, 1);
         assert_eq!(cfg.landing_offset_cm, [0, -120, 0]);
         assert_eq!(cfg.mount_calls.len(), 3);
         assert_eq!(cfg.dismount_calls.len(), 1);
         assert_eq!(cfg.forbidden_attack_calls.len(), 2);
-        assert!(cfg.load_log().contains("signature_confirmed=0"));
+        assert_eq!(cfg.dismount_flags, [false, false]);
+        assert_eq!(cfg.saddlebag_store_radius_cm, 200);
+        assert!(cfg.saddlebag_item_whitelist.is_empty());
+        assert!(cfg.saddlebag_model_hashes().is_empty());
+        assert_eq!(cfg.saddlebag_attach_bone, 0);
+        assert_eq!(cfg.saddlebag_attach_task_offset, 0);
+        assert_eq!(cfg.saddlebag_attach_pos_cm, [0, 0, 0]);
+        assert_eq!(cfg.saddlebag_attach_rot_cm, [0, 0, 0]);
+        assert_eq!(cfg.saddlebag_attach_flags, [true, false, true, false]);
+        assert_eq!(cfg.saddlebag_attach_p13, 0);
+        assert!(cfg.load_log().contains("signature_confirmed=1"));
         assert_eq!(MountConfig::parse("{}"), Err(AssetError::SchemaMismatch));
+    }
+
+    #[test]
+    fn saddlebag_config_rejects_bad_radius_and_flag_arrays() {
+        let bad_radius = EMBEDDED_MOUNT_JSON
+            .replace("\"store_radius_cm\": 200", "\"store_radius_cm\": 0");
+        assert_eq!(MountConfig::parse(&bad_radius), Err(AssetError::SchemaMismatch));
+        let bad_flags = EMBEDDED_MOUNT_JSON.replace(
+            "\"attach_flags\": [true, false, true, false]",
+            "\"attach_flags\": [true]",
+        );
+        assert_eq!(MountConfig::parse(&bad_flags), Err(AssetError::SchemaMismatch));
+        let bad_dismount = EMBEDDED_MOUNT_JSON.replace(
+            "\"dismount_flags\": [false, false]",
+            "\"dismount_flags\": [false]",
+        );
+        assert_eq!(MountConfig::parse(&bad_dismount), Err(AssetError::SchemaMismatch));
+        let bad_whitelist = EMBEDDED_MOUNT_JSON
+            .replace("\"item_whitelist\": []", "\"item_whitelist\": [\"not-a-hash\"]");
+        assert_eq!(MountConfig::parse(&bad_whitelist), Err(AssetError::SchemaMismatch));
+        let whitelist = EMBEDDED_MOUNT_JSON
+            .replace("\"item_whitelist\": []", "\"item_whitelist\": [\"1234567\", \"89\"]");
+        let cfg = MountConfig::parse(&whitelist).unwrap();
+        assert_eq!(cfg.saddlebag_model_hashes(), vec![1234567, 89]);
     }
 
     #[test]

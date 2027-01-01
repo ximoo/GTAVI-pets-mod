@@ -586,6 +586,7 @@ fn commit_to(tx: &mut SettingsTransaction, path: &Path) -> Option<SettingsApply>
         .to_ascii_lowercase();
     if lang == "zh" || lang == "en" {
         LANG_ZH.store(lang == "zh", Ordering::Relaxed);
+        companion::apply_language(lang == "zh");
     }
     let pairs = apply
         .ini

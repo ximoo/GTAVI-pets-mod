@@ -573,7 +573,7 @@ mod tests {
         assert!(!ctrl.capacity_visible());
         let logs = ctrl.store(&caps, "horse", "h1", "prop.medkit", Slot::L, &mut host);
         assert_eq!(logs, vec![
-            "saddlebag: blocked uid=h1 reason=signature_unconfirmed",
+            "saddlebag: blocked uid=h1 reason=backend_unverified",
             "saddlebag: store item=prop.medkit slot=L backend=none ok=0",
         ]);
         assert_eq!(host.attach_calls, 0);

@@ -24,6 +24,8 @@ pub struct BagConfig {
     pub require_alive: bool,
     pub mount_bones: Vec<String>,
     pub default_bone: String,
+    /// Fixed attachment offset in centimetres (x, y, z) applied to the mount bone.
+    pub attach_offset_x100: [i64; 3],
     pub target_interior: i32,
     pub signature_confirmed: bool,
     pub native_calls: Vec<String>,
@@ -57,6 +59,15 @@ impl BagConfig {
         let attach = root.get("attach").ok_or(AssetError::SchemaMismatch)?;
         let detach = root.get("detach").ok_or(AssetError::SchemaMismatch)?;
         let chain = root.get("native_chain").ok_or(AssetError::SchemaMismatch)?;
+        let offset = attach.array("offset_x100").ok_or(AssetError::SchemaMismatch)?;
+        if offset.len() != 3 {
+            return Err(AssetError::SchemaMismatch);
+        }
+        let attach_offset_x100 = [
+            offset[0].as_i64().ok_or(AssetError::SchemaMismatch)?,
+            offset[1].as_i64().ok_or(AssetError::SchemaMismatch)?,
+            offset[2].as_i64().ok_or(AssetError::SchemaMismatch)?,
+        ];
         let cfg = Self {
             schema_version: BAG_SCHEMA_VERSION,
             max_pickup_distance_cm: u64_field(pickup, "max_distance_cm")?,
@@ -68,6 +79,7 @@ impl BagConfig {
                 .filter(|s| !s.is_empty())
                 .ok_or(AssetError::SchemaMismatch)?
                 .to_string(),
+            attach_offset_x100,
             target_interior: i32::try_from(u64_field(detach, "target_interior")?)
                 .map_err(|_| AssetError::SchemaMismatch)?,
             signature_confirmed: chain.boolean("signature_confirmed")
@@ -427,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_config_parses_and_defaults_unconfirmed() {
+    fn embedded_config_parses_and_defaults_confirmed() {
         let cfg = BagConfig::embedded();
         assert_eq!(cfg.schema_version, BAG_SCHEMA_VERSION);
         assert_eq!(cfg.max_pickup_distance_cm, 300);
@@ -435,13 +447,22 @@ mod tests {
         assert_eq!(cfg.allowed_models, ["duffle_bag_carriable"]);
         assert_eq!(cfg.mount_bones, ["spine3", "mouth"]);
         assert_eq!(cfg.default_bone, "spine3");
-        assert!(!cfg.signature_confirmed);
+        assert_eq!(cfg.attach_offset_x100, [0, 0, 0]);
+        assert!(cfg.signature_confirmed);
         assert_eq!(cfg.native_calls, [
             "ENTITY::ATTACH_ENTITY_TO_ENTITY",
             "ENTITY::DETACH_ENTITY",
         ]);
-        assert!(cfg.load_log().contains("signature_confirmed=0"));
+        assert!(cfg.load_log().contains("signature_confirmed=1"));
         assert_eq!(BagConfig::parse("{}"), Err(AssetError::SchemaMismatch));
+    }
+
+    #[test]
+    fn missing_offset_and_unconfirmed_signature_handling() {
+        let raw = EMBEDDED_BAG_JSON.replace("\"signature_confirmed\": true", "\"signature_confirmed\": false");
+        assert!(!BagConfig::parse(&raw).unwrap().signature_confirmed);
+        let bad = EMBEDDED_BAG_JSON.replace("\"offset_x100\": [0, 0, 0]", "\"offset_x100\": [0, 0]");
+        assert_eq!(BagConfig::parse(&bad), Err(AssetError::SchemaMismatch));
     }
 
     #[test]

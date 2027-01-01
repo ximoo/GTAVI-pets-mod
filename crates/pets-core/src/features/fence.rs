@@ -208,7 +208,6 @@ impl FenceConfig {
             || self.escort_alert_radius_cm == 0
             || self.max_carried_items == 0
             || self.native_plan.blip_calls.is_empty()
-            || self.native_plan.marker_calls.is_empty()
             || self.native_plan.clear_calls.is_empty()
             || !self.text_keys.carried_hint.starts_with("fence.")
             || !self.text_keys.no_item.starts_with("fence.")
@@ -499,7 +498,10 @@ mod tests {
         assert_eq!(cfg.schema_version, FENCE_SCHEMA_VERSION);
         assert!(!cfg.items_confirmed);
         assert!(!cfg.coordinates_confirmed);
-        assert!(!cfg.native_plan.signature_confirmed);
+        assert!(cfg.native_plan.signature_confirmed);
+        assert!(cfg.native_plan.marker_calls.is_empty());
+        assert_eq!(cfg.native_plan.blip_calls, ["MAP::BLIP_ADD_FOR_COORDS", "MAP::SET_BLIP_COORDS"]);
+        assert_eq!(cfg.native_plan.clear_calls, ["MAP::REMOVE_BLIP"]);
         assert!(cfg.fences.is_empty());
         assert!(cfg.contraband_models.is_empty());
         assert_eq!(
@@ -512,7 +514,7 @@ mod tests {
         );
         assert!(!cfg.message("zh", &cfg.text_keys.carried_hint, None).unwrap().contains("¥"));
         assert_eq!(cfg.load_log(),
-            "fence: loaded schema=1 items=0 fences=0 items_confirmed=0 coordinates_confirmed=0 signature_confirmed=0");
+            "fence: loaded schema=1 items=0 fences=0 items_confirmed=0 coordinates_confirmed=0 signature_confirmed=1");
     }
 
     #[test]

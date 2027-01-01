@@ -29,6 +29,11 @@ pub struct BirdViewConfig {
     pub aim_deadzone_deg: u32,
     pub script_cam_blend_frames: u32,
     pub attach_offset_cm: [i64; 3],
+    pub cam_type_hash: u64,
+    pub cam_create_bool: bool,
+    pub attach_bool: bool,
+    pub render_ease: bool,
+    pub declarative_snapshot_fov_deg: u32,
     pub signature_confirmed: bool,
     pub enter_calls: Vec<String>,
     pub exit_calls: Vec<String>,
@@ -76,6 +81,12 @@ impl BirdViewConfig {
             aim_deadzone_deg: field(camera, "aim_deadzone_deg")?,
             script_cam_blend_frames: field(camera, "script_cam_blend_frames")?,
             attach_offset_cm,
+            cam_type_hash: camera.integer("cam_type_hash")
+                .and_then(|n| u64::try_from(n).ok()).ok_or(AssetError::SchemaMismatch)?,
+            cam_create_bool: camera.boolean("cam_create_bool").ok_or(AssetError::SchemaMismatch)?,
+            attach_bool: camera.boolean("attach_bool").ok_or(AssetError::SchemaMismatch)?,
+            render_ease: camera.boolean("render_ease").ok_or(AssetError::SchemaMismatch)?,
+            declarative_snapshot_fov_deg: field(camera, "declarative_snapshot_fov_deg")?,
             signature_confirmed: plan.boolean("signature_confirmed")
                 .ok_or(AssetError::SchemaMismatch)?,
             enter_calls: calls(plan, "enter_calls")?,
@@ -96,6 +107,7 @@ impl BirdViewConfig {
             || self.min_fov_deg == 0
             || self.bird_fov_deg < self.min_fov_deg
             || self.bird_fov_deg > self.max_fov_deg
+            || self.declarative_snapshot_fov_deg == 0
             || self.enter_calls.is_empty()
             || self.exit_calls.is_empty()
             || self.status_calls.is_empty()
@@ -141,7 +153,7 @@ pub fn view_mode_name(mode: ViewMode) -> &'static str {
 /// Validated live subject for one shared-view session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BirdSubject {
-    pub uid: u64,
+    pub uid: String,
     pub species: String,
     pub ent: (u64, u64),
     pub alive: bool,
@@ -178,6 +190,7 @@ pub enum ExitReason {
     SignatureUnconfirmed,
     PrepareFailed,
     RestoreTimeout,
+    Disable,
 }
 
 impl ExitReason {
@@ -197,6 +210,7 @@ impl ExitReason {
             Self::SignatureUnconfirmed => "signature_unconfirmed",
             Self::PrepareFailed => "prepare_failed",
             Self::RestoreTimeout => "restore_timeout",
+            Self::Disable => "disable",
         }
     }
 }
@@ -447,9 +461,11 @@ impl BirdViewController {
         );
         if let Some(target) = decision.target {
             let stealth_line = host.apply_mark(pet_name, &target, now_ms, &mut self.mark_state);
-            let ok = self.mark_state.last_attempt.as_ref()
-                .is_some_and(|a| a.ok && a.target == target.ent);
-            vec![mark_log(target.ent, ok, None), stealth_line]
+            let attempt = self.mark_state.last_attempt.as_ref()
+                .filter(|a| a.target == target.ent);
+            let ok = attempt.is_some_and(|a| a.ok);
+            let reason = if ok { None } else { Some(attempt.map(|a| a.reason).unwrap_or("error")) };
+            vec![mark_log(target.ent, ok, reason), stealth_line]
         } else {
             let probe = candidates.iter()
                 .find(|t| t.valid_coords())
@@ -627,7 +643,7 @@ mod tests {
 
     fn subject() -> BirdSubject {
         BirdSubject {
-            uid: 7,
+            uid: "7".into(),
             species: "bird".into(),
             ent: (11, 22),
             alive: true,
@@ -659,16 +675,21 @@ mod tests {
     }
 
     #[test]
-    fn embedded_config_parses_and_defaults_unconfirmed() {
+    fn embedded_config_parses_and_declares_confirmed_plan() {
         let cfg = BirdViewConfig::embedded();
         assert_eq!(cfg.schema_version, 1);
         assert_eq!(cfg.exit_timeout_frames, 12);
         assert_eq!(cfg.bird_fov_deg, 95);
         assert_eq!(cfg.attach_offset_cm, [0, 0, 0]);
-        assert!(!cfg.signature_confirmed);
+        assert_eq!(cfg.cam_type_hash, 26_379_945);
+        assert!(cfg.cam_create_bool);
+        assert!(cfg.attach_bool);
+        assert!(cfg.render_ease);
+        assert_eq!(cfg.declarative_snapshot_fov_deg, 60);
+        assert!(cfg.signature_confirmed);
         assert_eq!(cfg.enter_calls.len(), 4);
-        assert_eq!(cfg.exit_calls.len(), 4);
-        assert!(cfg.load_log().contains("signature_confirmed=0"));
+        assert_eq!(cfg.exit_calls.len(), 3);
+        assert!(cfg.load_log().contains("signature_confirmed=1"));
         assert_eq!(BirdViewConfig::parse("{}"), Err(AssetError::SchemaMismatch));
     }
 
@@ -690,6 +711,9 @@ mod tests {
         assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
         cfg = BirdViewConfig::embedded();
         cfg.exit_calls.clear();
+        assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
+        cfg = BirdViewConfig::embedded();
+        cfg.declarative_snapshot_fov_deg = 0;
         assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
     }
 
@@ -934,6 +958,9 @@ mod tests {
         let logs = ctrl.force_exit(ExitReason::ScriptException, &mut host);
         assert_eq!(logs, vec!["bird_view: exit reason=script_exception restored=1 frames=1"]);
         assert!(ctrl.force_exit(ExitReason::PlayerToggle, &mut host).is_empty());
+        let (mut ctrl, mut host) = active_controller();
+        assert_eq!(ctrl.force_exit(ExitReason::Disable, &mut host),
+            vec!["bird_view: exit reason=disable restored=1 frames=1"]);
     }
 
     #[test]

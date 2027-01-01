@@ -27,12 +27,14 @@ pub struct MarkConfig {
     pub require_alive: bool,
     pub require_hostile: bool,
     pub min_target_hp: i64,
+    pub hostile_probe_radius_cm: u64,
     pub target_types: Vec<String>,
     pub tag_name: String,
     pub tag_id: u64,
     pub known_flag: u64,
     pub discovered_flag: u64,
     pub signature_confirmed: bool,
+    pub readback_call: String,
     pub native_calls: Vec<String>,
 }
 
@@ -60,6 +62,7 @@ impl MarkConfig {
             usize::try_from(u64_field(probe, "max_targets_per_attempt")?)
                 .map_err(|_| AssetError::SchemaMismatch)?;
         let min_target_hp = probe.integer("min_target_hp").ok_or(AssetError::SchemaMismatch)?;
+        let hostile_probe_radius_cm = u64_field(probe, "hostile_probe_radius_cm")?;
         let target_types = probe.array("target_types")
             .ok_or(AssetError::SchemaMismatch)?
             .iter()
@@ -73,6 +76,8 @@ impl MarkConfig {
                 .ok_or(AssetError::SchemaMismatch))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let readback_call = chain.string("readback").filter(|s| !s.is_empty())
+            .ok_or(AssetError::SchemaMismatch)?.to_string();
         let cfg = Self {
             schema_version: MARK_SCHEMA_VERSION,
             max_distance_cm,
@@ -82,6 +87,7 @@ impl MarkConfig {
             require_alive: bool_field(probe, "require_alive")?,
             require_hostile: bool_field(probe, "require_hostile")?,
             min_target_hp,
+            hostile_probe_radius_cm,
             target_types,
             tag_name: tag.string("name").filter(|s| !s.is_empty())
                 .ok_or(AssetError::SchemaMismatch)?.to_string(),
@@ -89,6 +95,7 @@ impl MarkConfig {
             known_flag: u64_field(tag, "known")?,
             discovered_flag: u64_field(tag, "discovered")?,
             signature_confirmed: bool_field(chain, "signature_confirmed")?,
+            readback_call,
             native_calls,
         };
         cfg.validate()?;
@@ -101,11 +108,13 @@ impl MarkConfig {
 
     pub fn validate(&self) -> Result<(), AssetError> {
         if self.max_distance_cm == 0
+            || self.hostile_probe_radius_cm == 0
             || self.cone_half_angle_deg == 0
             || self.cone_half_angle_deg > 180
             || self.max_targets_per_attempt == 0
             || self.target_types.is_empty()
             || self.native_calls.len() != 4
+            || self.readback_call.is_empty()
             || self.tag_id == 0
         {
             return Err(AssetError::SchemaMismatch);
@@ -343,6 +352,8 @@ mod tests {
             "PLAYER::_MARK_DISCOVERABLE_KNOWN",
             "PLAYER::_MARK_DISCOVERABLE_DISCOVERED",
         ]);
+        assert_eq!(cfg.readback_call, "ENTITY::_HAS_ENTITY_TAG");
+        assert_eq!(cfg.hostile_probe_radius_cm, 150);
         assert!(!cfg.signature_confirmed);
         assert!(cfg.load_log().contains("signature_confirmed=0"));
         assert_eq!(MarkConfig::parse("{}"), Err(AssetError::SchemaMismatch));
@@ -495,6 +506,12 @@ mod tests {
         assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
         cfg = MarkConfig::embedded();
         cfg.native_calls.clear();
+        assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
+        cfg = MarkConfig::embedded();
+        cfg.readback_call.clear();
+        assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
+        cfg = MarkConfig::embedded();
+        cfg.hostile_probe_radius_cm = 0;
         assert_eq!(cfg.validate(), Err(AssetError::SchemaMismatch));
         let mut nan = target((1, 2), 100.0, 0.0);
         nan.distance_cm = f32::NAN;

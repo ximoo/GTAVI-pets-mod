@@ -411,6 +411,11 @@ pub fn set_enabled(on: bool) {
     log_line(&format!("companion: K9 -> {}", if on { "ON" } else { "OFF" }));
 }
 
+/// Push a runtime language switch into the live K9 host.
+pub fn apply_language(zh: bool) {
+    with_host(|h| h.apply_language(zh));
+}
+
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -705,6 +710,19 @@ fn dispatch_row_action(rt: &mut Runtime, action: &str, _km: &KeyMap) {
         }
         "pet_play" => {
             let _ = with_host(|h| pet::pet_cmd_play(h));
+        }
+        "interact_handover_weapon" => {
+            let _ = with_host(|h| {
+                h.live_action(pets_host::adapters::live::LiveAction::HandoverWeapon)
+            });
+        }
+        "interact_carry_bag" => {
+            let _ = with_host(|h| h.live_action(pets_host::adapters::live::LiveAction::CarryBag));
+        }
+        "interact_contraband_bring" => {
+            let _ = with_host(|h| {
+                h.live_action(pets_host::adapters::live::LiveAction::ContrabandBring)
+            });
         }
         "pet_stable" => {
             let _ = with_host(|h| pet::pet_toggle_home(h));

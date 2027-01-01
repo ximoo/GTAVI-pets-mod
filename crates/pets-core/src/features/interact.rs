@@ -21,6 +21,8 @@ pub struct HandoverConfig {
     pub attach_timeout_ms: u64,
     pub carry_timeout_ms: u64,
     pub deliver_timeout_ms: u64,
+    /// Pet-to-player distance (cm) at which the carried weapon is handed back.
+    pub deliver_distance_cm: u64,
     pub bone: u32,
     pub offset_x100: [i64; 3],
     pub detach_offset_x100: [i64; 3],
@@ -61,6 +63,7 @@ impl HandoverConfig {
             attach_timeout_ms: u64_field(timing, "attach_timeout_ms")?,
             carry_timeout_ms: u64_field(timing, "carry_timeout_ms")?,
             deliver_timeout_ms: u64_field(timing, "deliver_timeout_ms")?,
+            deliver_distance_cm: u64_field(timing, "deliver_distance_cm")?,
             bone: u32::try_from(attachment.integer("bone").ok_or("missing bone")?)
                 .map_err(|_| "invalid bone")?,
             offset_x100: triple(attachment, "offset_x100")?,
@@ -81,6 +84,7 @@ impl HandoverConfig {
         if self.attach_timeout_ms == 0
             || self.carry_timeout_ms == 0
             || self.deliver_timeout_ms == 0
+            || self.deliver_distance_cm == 0
             || self.native_calls.len() != 9
         {
             return Err("invalid handover config");
@@ -346,17 +350,27 @@ mod tests {
     }
 
     #[test]
-    fn embedded_config_parses_defaults_and_unconfirmed_signature() {
+    fn embedded_config_parses_defaults_and_confirmed_signature() {
         let c = cfg();
         assert_eq!(c.schema_version, 1);
         assert_eq!(c.attach_timeout_ms, 1500);
         assert_eq!(c.carry_timeout_ms, 6000);
         assert_eq!(c.deliver_timeout_ms, 6000);
+        assert_eq!(c.deliver_distance_cm, 250);
         assert_eq!(c.offset_x100, [0, 0, 0]);
         assert_eq!(c.detach_offset_x100, [0, -100, 0]);
         assert_eq!(c.native_calls.len(), 9);
+        assert!(c.signature_confirmed);
+        assert!(c.load_log().contains("signature_confirmed=1"));
+    }
+
+    #[test]
+    fn unconfirmed_signature_is_still_parseable_and_rejects_zero_deliver_distance() {
+        let raw = EMBEDDED_HANDOVER_JSON.replace("\"signature_confirmed\": true", "\"signature_confirmed\": false");
+        let c = HandoverConfig::parse(&raw).unwrap();
         assert!(!c.signature_confirmed);
-        assert!(c.load_log().contains("signature_confirmed=0"));
+        let zero = EMBEDDED_HANDOVER_JSON.replace("\"deliver_distance_cm\": 250", "\"deliver_distance_cm\": 0");
+        assert_eq!(HandoverConfig::parse(&zero), Err("invalid handover config"));
     }
 
     #[test]

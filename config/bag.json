@@ -7,14 +7,15 @@
   },
   "attach": {
     "mount_bones": ["spine3", "mouth"],
-    "default_bone": "spine3"
+    "default_bone": "spine3",
+    "offset_x100": [0, 0, 0]
   },
   "detach": {
     "max_drop_distance_cm": 250,
     "target_interior": 0
   },
   "native_chain": {
-    "signature_confirmed": false,
+    "signature_confirmed": true,
     "calls": [
       "ENTITY::ATTACH_ENTITY_TO_ENTITY",
       "ENTITY::DETACH_ENTITY"

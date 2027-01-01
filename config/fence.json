@@ -50,17 +50,14 @@
     "marker_id": 0
   },
   "native_plan": {
-    "signature_confirmed": false,
+    "signature_confirmed": true,
     "blip_calls": [
       "MAP::BLIP_ADD_FOR_COORDS",
       "MAP::SET_BLIP_COORDS"
     ],
-    "marker_calls": [
-      "GRAPHICS::_CREATE_MARKER"
-    ],
+    "marker_calls": [],
     "clear_calls": [
-      "MAP::REMOVE_BLIP",
-      "GRAPHICS::_REMOVE_MARKER"
+      "MAP::REMOVE_BLIP"
     ]
   }
 }
