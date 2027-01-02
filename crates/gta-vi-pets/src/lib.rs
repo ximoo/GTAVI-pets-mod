@@ -423,8 +423,16 @@ unsafe extern "system" fn on_pause_select(_user: *mut c_void, entry: vise_handle
     }
     PAUSE_ENTRY.store(pack_handle(entry), Ordering::Release);
     // The settings UI is the title's own Settings screen (VISE native Settings Page).
-    // There is no self-drawn fallback page; the open itself runs on the next script tick.
-    gameui_page::request_open();
+    // Try to open it right here while the Pause menu is still up; if the host defers the
+    // open to the script tick, `poll()` retries through the request flag on the next tick.
+    let opened = gameui_page::try_open();
+    pets_host::log_line(&format!(
+        "settings: pause entry selected native_page_open={}",
+        opened as i32
+    ));
+    if !opened {
+        gameui_page::request_open();
+    }
     pets_host::emit_event("pets.settings.open", "");
     1
 }

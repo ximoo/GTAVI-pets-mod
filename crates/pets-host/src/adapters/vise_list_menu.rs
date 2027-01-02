@@ -125,6 +125,11 @@ pub fn words_error(words: &str) -> Option<&'static str> {
     None
 }
 
+/// x and y of a `Vector3` share one 64-bit native cell (bits(x) | bits(y) << 32).
+fn vec3_xy(x: f32, y: f32) -> u64 {
+    (x.to_bits() as u64) | ((y.to_bits() as u64) << 32)
+}
+
 fn ok_status(id: u64, args: &[u64]) -> bool {
     vise_native_status(id, args).0 == VISE_OK
 }
@@ -324,15 +329,11 @@ pub fn open(rows: &[(String, bool)], highlight: usize) -> bool {
         }
     }
     let _ = set_highlight(highlight as i32);
+    // `HUD::_OPEN_LIST_MENU_AT_COORDS(v3, f32, i32)`: the vector spans two 64-bit cells
+    // (x|y packed, z), then the float and the int cell — four cells in total.
     let (ok, _) = status_and_bool(
         HUD::_OPEN_LIST_MENU_AT_COORDS,
-        &[
-            0.0f32.to_bits() as u64,
-            0.0f32.to_bits() as u64,
-            0.0f32.to_bits() as u64,
-            0.0f32.to_bits() as u64,
-            0,
-        ],
+        &[vec3_xy(0.0, 0.0), 0.0f32.to_bits() as u64, 0.0f32.to_bits() as u64, 0],
     );
     if !ok {
         return abandon(&mut st, "list menu could not be opened");

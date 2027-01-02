@@ -450,7 +450,23 @@ pub(crate) fn active_pet_snapshot() -> (String, String, String, u8) {
     pet::pet_with(|p| {
         let entry = p.roster.active().cloned();
         let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| p.name().to_string());
-        let uid = entry.as_ref().map(|e| e.uid.clone()).unwrap_or_else(|| p.st.uid.clone());
+        // A live companion can outlive its roster identity (e.g. the previous pet was
+        // released and the configured breed was summoned again). The L1 menu must still
+        // open for it, so fall back to any remaining uid and finally to a stable marker
+        // while the ped is alive.
+        let uid = entry
+            .as_ref()
+            .map(|e| e.uid.clone())
+            .filter(|u| !u.is_empty())
+            .or_else(|| (!p.st.uid.is_empty()).then(|| p.st.uid.clone()))
+            .or_else(|| (!p.roster.active_uid.is_empty()).then(|| p.roster.active_uid.clone()))
+            .unwrap_or_else(|| {
+                if p.st.ped.valid() {
+                    "companion-live".to_string()
+                } else {
+                    String::new()
+                }
+            });
         let species = entry.as_ref().map(|e| e.species.clone()).unwrap_or_else(|| p.settings.species.clone());
         let bond_level = entry.as_ref().map(|e| e.bond_level).unwrap_or(p.st.bond_level);
         (name, uid, species, bond_level)
@@ -493,6 +509,12 @@ fn refresh_interaction_menu() {
                 && rising_partner
                 && !crate::gameui_page::gameui_active()
                 && !settings::rebind_capture()));
+    if rt.open_requested && !has_pet {
+        rt.open_requested = false;
+        log_line(&format!(
+            "interact_menu: open skipped reason=no_pet name='{name}' uid='{uid}'"
+        ));
+    }
     if !has_pet && rt.interaction_open {
         rt.interaction_open = false;
         rt.interaction_state = None;
@@ -526,6 +548,11 @@ fn refresh_interaction_menu() {
             log_line(&interaction_menu_open_log(&state));
             im::avatar_log(avatar_source, ok);
             open_native_list_menu(&state);
+        } else {
+            log_line(&format!(
+                "interact_menu: open skipped reason=assemble_none partner_present={} name='{name}' uid='{uid}'",
+                probe.partner_present as i32
+            ));
         }
     } else if rt.interaction_open {
         rt.interaction_state = assemble_interaction_menu(
@@ -643,6 +670,7 @@ pub fn tick(ui_open: bool, zh: bool, dt: f32) {
         if poll.open_l1 && !rt.interaction_open {
             rt.open_requested = true;
             rt.last_layer = Some(ConsumeLayer::InteractMenu);
+            log_line("interact_menu: toggle requested pad");
         }
     }
     // Pad navigation of the native GameUI settings page is owned by the game page itself;
@@ -734,6 +762,7 @@ pub fn on_key(key: u32, down: bool, up: bool) {
             {
                 rt.open_requested = true;
                 rt.last_layer = Some(ConsumeLayer::InteractMenu);
+                log_line(&format!("interact_menu: toggle requested vk={}", ev.vk));
             }
             return;
         }
