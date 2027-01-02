@@ -1,27 +1,22 @@
-//! Standalone `GTA-VI-PETs.ini` settings, `[keys]` runtime KeyMap and the VISE pause-menu
-//! pet settings page.
+//! Standalone `GTA-VI-PETs.ini` settings, `[keys]` runtime KeyMap and the Draft/Snapshot
+//! transaction behind the native GameUI Settings page.
 //!
-//! The 14 rows are standalone companion-pets settings;
-//! as a standalone MOD they live in GTA-VI-PETs' own pause-menu entry via VISE ABI 1.5.
+//! The settings UI is the title's own Settings screen (VISE native Settings Page). There is
+//! no self-drawn fallback panel here: this module owns only data + persistence.
 //! `[keys]` is the single source of truth for runtime key bindings, loaded on `load()` and
 //! atomically rewritten (`tmp -> rename`) on rebind / restore defaults.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use pets_core::api::legacy::input::{
-    Action, ConsumeLayer, KeyMap, RebindError, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_INSERT, VK_LEFT,
-    VK_PAD_A, VK_PAD_B, VK_PAD_DDOWN, VK_PAD_DLEFT, VK_PAD_DRIGHT, VK_PAD_DUP, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_UP,
-};
+use pets_core::api::legacy::input::{Action, KeyMap, RebindError};
 use pets_core::api::legacy::settings::{
     render_ini_full, SettingsApply, SettingsCancel, SettingsSnapshot, SettingsTransaction,
 };
 use pets_core::api::{tr, ui_layout, Language, UiLayout};
-use pets_host::draw;
 use pets_host::win;
 
 use crate::companion;
@@ -29,14 +24,9 @@ use crate::companion;
 static INI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static LANG_ZH: AtomicBool = AtomicBool::new(true);
-/// Selected row on the standalone pause-menu settings page (`u32::MAX` = closed).
-static CURSOR: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Deadline for swallowing the Esc/B edge that closes the settings page, so `on_tick` cannot
-/// forward it to the K9 menu right after `on_pause_command` closed the page.
-static BACK_SUPPRESS_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-/// Process-global INI, CURSOR and PAGE_TX state; serialize tests that drive them.
+/// Process-global INI and PAGE_TX state; serialize tests that drive them.
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Runtime key map (loaded from `[keys]`). `OnceLock` + `Mutex` keeps the static initialization
@@ -46,9 +36,7 @@ static KEYMAP: OnceLock<Mutex<KeyMap>> = OnceLock::new();
 static PAGE_TX: Mutex<Option<SettingsTransaction>> = Mutex::new(None);
 static REBIND_CAPTURE: AtomicBool = AtomicBool::new(false);
 static EDITING: AtomicBool = AtomicBool::new(false);
-static CAPTURED_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-pub const ROW_ENABLE: i32 = 1100;
+static CAPTURED_KEY: AtomicI32 = AtomicI32::new(0);
 
 const SECTION: &str = "pets";
 const KEYS_SECTION: &str = "keys";
@@ -69,22 +57,6 @@ pub fn title(zh: bool) -> &'static str {
 pub fn now_ms() -> u64 {
     // SAFETY: plain value query.
     unsafe { win::GetTickCount64() }
-}
-
-/// Swallow one Esc/B key edge while the post-close suppression window is active.
-pub fn consume_back_edge(vk: u32) -> bool {
-    if vk != VK_ESCAPE as u32 && vk != VK_PAD_B as u32 {
-        return false;
-    }
-    let until = BACK_SUPPRESS_UNTIL.load(Ordering::Relaxed);
-    if until == 0 {
-        return false;
-    }
-    if until.wrapping_sub(now_ms()) <= ui().settings.back_suppress_ms {
-        BACK_SUPPRESS_UNTIL.store(0, Ordering::Relaxed);
-        return true;
-    }
-    false
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -435,6 +407,7 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+#[allow(dead_code)] // runtime enable toggle kept for tests and the settings transaction
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if let Some(tx) = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -452,11 +425,6 @@ pub fn set_enabled(on: bool) {
             p.as_ptr(),
         );
     }
-}
-
-/// L2 native GameUI active: the self-drawn 14-row page and L1/L2 overlap are short-circuited.
-pub(crate) fn l2_active() -> bool {
-    crate::gameui_page::gameui_active()
 }
 
 /// Open a Draft/Snapshot transaction for the native 3-tab page (no disk write).
@@ -626,23 +594,6 @@ pub(crate) fn cancel_transaction() -> Option<SettingsCancel> {
     guard.as_mut().map(|tx| tx.cancel())
 }
 
-pub fn page_open() -> bool {
-    !l2_active() && CURSOR.load(Ordering::Relaxed) != u32::MAX
-}
-
-pub fn close_page() {
-    CURSOR.store(u32::MAX, Ordering::Relaxed);
-    let _ = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).take();
-}
-
-pub fn open_page() {
-    if crate::gameui_page::try_open() {
-        return;
-    }
-    CURSOR.store(0, Ordering::Relaxed);
-    *PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(SettingsTransaction::open(settings_snapshot()));
-}
-
 /// Frozen `[pets]` + `[keys]` snapshot used to open the Draft/Snapshot transaction.
 fn settings_snapshot() -> SettingsSnapshot {
     let c = companion::config_snapshot();
@@ -684,231 +635,15 @@ fn settings_snapshot() -> SettingsSnapshot {
     }
 }
 
-/// Close the settings page and hand VISE's pause router back to our pause entry.
-pub fn close_page_ui() {
-    close_page();
-    BACK_SUPPRESS_UNTIL.store(now_ms().wrapping_add(ui().settings.back_suppress_ms), Ordering::Relaxed);
-    if let Some(h) = pets_host::host() {
-        if let (Some(active), Some(ret)) = (h.set_pause_page_active, h.return_to_pause_entry) {
-            let entry = crate::unpack_handle(crate::PAUSE_ENTRY.load(Ordering::Acquire));
-            if entry.id != 0 {
-                // SAFETY: handles come from VISE's pause-entry registration.
-                unsafe {
-                    let _ = active(h.ctx, entry, 0);
-                    let _ = ret(h.ctx, entry);
-                }
-            }
-        }
-    }
-    pets_host::emit_event("pets.settings.close", "");
-}
-
-fn labels(zh: bool) -> Vec<&'static str> {
-    let lang = lang_enum(zh);
-    ui().settings.labels.iter().map(|key| tr(lang, key)).collect()
-}
-
-fn fmt_num(v: f64) -> String {
-    if (v - v.round()).abs() < 0.05 {
-        format!("{:.0}", v.round())
-    } else {
-        format!("{:.1}", v)
-    }
-}
-
-fn row_value(id: i32, zh: bool) -> String {
-    if id == ROW_ENABLE {
-        return onoff_label(companion::enabled(), zh);
-    }
-    if id == 1112 {
-        let key = if companion::enabled() {
-            &ui().settings.on_key
-        } else {
-            &ui().settings.off_key
-        };
-        return tr(lang_enum(zh), key).to_string();
-    }
-    if id == 1113 {
-        let label = companion::pet_look_label();
-        if !label.is_empty() {
-            return label;
-        }
-        let (idx, count) = companion::pet_look_position();
-        return format!("{}/{}", idx.max(0), count.max(0));
-    }
-    let c = companion::config_snapshot();
-    match id {
-        1101 => onoff_label(c.attack_lethal, zh),
-        1102 => onoff_label(c.auto_defend, zh),
-        1103 => onoff_label(c.real_follow, zh),
-        1104 => onoff_label(c.allow_truck_bed, zh),
-        1105 => onoff_label(c.show_hud, zh),
-        1106 => onoff_label(c.invincible_dog, zh),
-        1107 => onoff_label(c.allow_entering_interiors, zh),
-        1108 => fmt_num(c.whistle_volume as f64),
-        1109 => fmt_num(c.search_radius as f64),
-        1110 => fmt_num(c.roam_radius as f64),
-        1111 => fmt_num(c.teleport_distance as f64),
-        _ => String::new(),
-    }
-}
-
-/// Human-readable ON/OFF label for the settings page (`settings_on` / `settings_off`).
-fn onoff_label(on: bool, zh: bool) -> String {
-    tr(lang_enum(zh), if on { "settings_on" } else { "settings_off" }).to_string()
-}
-
-fn onoff(on: bool) -> String {
-    if on { "1".to_string() } else { "0".to_string() }
-}
-
-fn stepped(cur: f64, delta: i32, step: f64, lo: f64, hi: f64) -> String {
-    fmt_num((cur + delta as f64 * step).clamp(lo, hi))
-}
-
-fn adjust(row: i32, delta: i32) {
-    if row == ROW_ENABLE {
-        set_enabled(!companion::enabled());
-        return;
-    }
-    if row == 1113 {
-        companion::pet_look_step(delta.signum());
-        return;
-    }
-    let c = companion::config_snapshot();
-    let (key, value) = match row {
-        1101 => ("AttackLethal", onoff(!c.attack_lethal)),
-        1102 => ("AutoDefend", onoff(!c.auto_defend)),
-        1103 => ("RealFollow", onoff(!c.real_follow)),
-        1104 => ("AllowTruckBed", onoff(!c.allow_truck_bed)),
-        1105 => ("ShowHud", onoff(!c.show_hud)),
-        1106 => ("InvincibleDog", onoff(!c.invincible_dog)),
-        1107 => ("AllowEnteringInteriors", onoff(!c.allow_entering_interiors)),
-        1108 => ("WhistleVolume", stepped(c.whistle_volume as f64, delta, 5.0, 0.0, 100.0)),
-        1109 => ("SearchRadius", stepped(c.search_radius as f64, delta, 5.0, 5.0, 50.0)),
-        1110 => ("RoamRadius", stepped(c.roam_radius as f64, delta, 1.0, 2.0, 20.0)),
-        1111 => ("TeleportDistance", stepped(c.teleport_distance as f64, delta, 5.0, 10.0, 150.0)),
-        _ => return,
-    };
-    if let Some(tx) = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        if let Ok(num) = value.parse::<i32>() {
-            tx.set_number(key, num);
-        } else {
-            tx.set_bool(key, value == "1");
-        }
-    }
-    companion::apply_config_key(key, &value);
-}
-
-/// Handle a game-window key event while the standalone settings page is open.
-/// Returns `true` when the key was consumed; exactly one branch consumes a given key.
-/// Insert is reserved (settings-page adopt slot, never left adjust); Delete is unbound (never
-/// right adjust and never release); Enter / Space / PadA are consumed once (no double dispatch).
-pub fn on_key(vk: u32, down: i32, mods: u32) -> bool {
-    if l2_active() {
-        return false;
-    }
-    if !page_open() || down == 0 || (mods & pets_abi::VISE_KEY_MOD_REPEAT) != 0 {
-        return page_open();
-    }
-    let code = vk as i32;
-    let cur = CURSOR.load(Ordering::Relaxed) as usize;
-    let row_count = ui().settings.row_count;
-    // The same MenuToggle key that opens this page closes it again (toggle), matching the
-    // L1 interaction menu. Esc / B also close and hand control back to the pause entry.
-    let km = keymap();
-    if code == km.vk(pets_core::api::legacy::input::Action::MenuToggle).unwrap_or_default()
-        || km.pad(pets_core::api::legacy::input::Action::MenuToggle) == Some(code)
-    {
-        close_page_ui();
-        pets_core::api::legacy::input::log_consumed(ConsumeLayer::SettingsPage, code);
-        return true;
-    }
-    match code {
-        VK_ESCAPE | VK_PAD_B => close_page_ui(),
-        VK_UP | VK_PAD_DUP => CURSOR.store(((cur + row_count - 1) % row_count) as u32, Ordering::Relaxed),
-        VK_DOWN | VK_PAD_DDOWN => CURSOR.store(((cur + 1) % row_count) as u32, Ordering::Relaxed),
-        VK_LEFT | VK_PAD_DLEFT => adjust(ROW_ENABLE + cur as i32, -1),
-        VK_RIGHT | VK_PAD_DRIGHT | VK_RETURN | VK_SPACE | VK_PAD_A => {
-            adjust(ROW_ENABLE + cur as i32, 1)
-        }
-        VK_INSERT => {
-            // Reserved: consumed by the settings page only, never forwarded as a left adjust.
-            pets_host::emit_event("pets.settings.insert", "");
-        }
-        VK_DELETE => {
-            // Reserved and unbound by default; consumed here so it can never reach L0 release.
-            pets_host::emit_event("pets.settings.delete_ignored", "");
-        }
-        _ => return false,
-    }
-    pets_core::api::legacy::input::log_consumed(ConsumeLayer::SettingsPage, code);
-    true
-}
-
-/// Draw the standalone pet settings page on VISE's HUD surface (normalized coordinates).
-pub fn draw_page() {
-    if l2_active() || !page_open() {
-        return;
-    }
-    let zh = lang_zh();
-    let labels = labels(zh);
-    let cur = CURSOR.load(Ordering::Relaxed) as usize;
-    let ui = ui();
-    let c = &ui.colors;
-    let g = &ui.geometry;
-
-    draw::rect(g.scrim[0], g.scrim[1], g.scrim[2], g.scrim[3], c.scrim);
-    draw::rect(g.frame[0], g.frame[1], g.frame[2], g.frame[3], c.pink);
-    draw::rect(g.frame_inner[0], g.frame_inner[1], g.frame_inner[2], g.frame_inner[3], c.bg);
-    draw::text(title(zh), g.title[0], g.title[1], g.title[2], c.text, 0, 0);
-    draw::rect(g.rule[0], g.rule[1], g.rule[2], g.rule[3], c.cyan);
-
-    for (i, label) in labels.iter().enumerate() {
-        let y = g.row_y0 + i as f32 * g.row_step;
-        let sel = i == cur;
-        draw::rect(g.row_x, y, g.row_w, g.row_h, if sel { c.selection } else { c.card });
-        if sel {
-            draw::rect(
-                g.selection_x,
-                y + g.selection_y_offset,
-                g.selection_w,
-                g.selection_h,
-                c.pink,
-            );
-        }
-        let id = ROW_ENABLE + i as i32;
-        draw::text(label, g.label_x, y + g.row_text_y_offset, g.row_font, c.text, 0, 0);
-        draw::text(
-            &row_value(id, zh),
-            g.value_x,
-            y + g.row_text_y_offset,
-            g.row_font,
-            if sel { c.cyan } else { c.dim },
-            2,
-            0,
-        );
-    }
-    draw::text(
-        tr(lang_enum(zh), &ui.settings.hint_key),
-        g.hint[0],
-        g.hint[1],
-        g.hint[2],
-        c.dim,
-        0,
-        0,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
 
     #[test]
-    fn page_open_uses_draft_snapshot_transaction() {
+    fn settings_page_uses_draft_snapshot_transaction() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        open_page();
+        open_transaction();
         {
             let guard = PAGE_TX.lock().unwrap_or_else(|e| e.into_inner());
             let tx = guard.as_ref().expect("transaction open");
@@ -921,22 +656,8 @@ mod tests {
             1
         );
         set_enabled(!enabled());
-        close_page();
+        close_transaction();
         assert!(PAGE_TX.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-    }
-
-    #[test]
-    fn close_page_ui_suppresses_only_one_back_edge() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        close_page_ui();
-        assert!(!page_open());
-        assert!(!consume_back_edge(VK_UP as u32), "arrow keys are not back edges");
-        assert!(consume_back_edge(VK_ESCAPE as u32), "Esc right after close is swallowed");
-        assert!(!consume_back_edge(VK_ESCAPE as u32), "the next Esc is not swallowed");
-        close_page_ui();
-        assert!(consume_back_edge(VK_PAD_B as u32), "B right after close is swallowed");
-        assert!(!consume_back_edge(VK_PAD_B as u32));
-        close_page();
     }
 
     #[test]
@@ -1004,40 +725,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_on_key_consumes_pad_dpad_confirm_back_and_pad_menu_toggle() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        open_page();
-        CURSOR.store(0, Ordering::Relaxed);
-        assert!(on_key(VK_PAD_DDOWN as u32, 1, 0), "D-Pad down navigates rows");
-        assert_eq!(CURSOR.load(Ordering::Relaxed), 1);
-        assert!(on_key(VK_PAD_DUP as u32, 1, 0), "D-Pad up navigates rows");
-        assert_eq!(CURSOR.load(Ordering::Relaxed), 0);
-        assert!(on_key(VK_PAD_A as u32, 1, 0), "Pad A confirms/adjusts the row");
-        let lb = keymap()
-            .pad(pets_core::api::legacy::input::Action::MenuToggle)
-            .expect("MenuToggle has a default pad");
-        assert!(on_key(lb as u32, 1, 0), "pad MenuToggle toggles the page closed");
-        assert!(!page_open());
-        close_page();
-    }
-
-    #[test]
-    fn settings_on_key_rejects_insert_delete_as_left_right_and_enter_once() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        open_page();
-        CURSOR.store(8, Ordering::Relaxed); // Whistle volume (number row)
-        let before = companion::config_snapshot().whistle_volume;
-        assert!(on_key(VK_INSERT as u32, 1, 0));
-        assert_eq!(companion::config_snapshot().whistle_volume, before, "Insert must not adjust left");
-        assert!(on_key(VK_DELETE as u32, 1, 0));
-        assert_eq!(companion::config_snapshot().whistle_volume, before, "Delete must not adjust right");
-        assert!(on_key(VK_RETURN as u32, 1, 0), "Enter is consumed once by settings page");
-        assert!(on_key(VK_PAD_A as u32, 1, 0), "PadA is consumed once by settings page");
-        assert!(on_key(VK_RETURN as u32, 1, pets_abi::VISE_KEY_MOD_REPEAT), "repeat is ignored");
-        close_page();
-    }
-
-    #[test]
     fn apply_preserves_legacy_f6_and_installs_captured_draft_keymap() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pets-apply-keymap-{}", std::process::id()));
@@ -1063,7 +750,7 @@ mod tests {
         let text = read_ini_text(&ini_path());
         assert!(text.contains("legacy_f6=1"));
         assert!(text.contains("menu_toggle=117"));
-        close_page();
+        close_transaction();
     }
 
     #[test]

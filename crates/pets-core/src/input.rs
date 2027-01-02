@@ -1160,14 +1160,8 @@ pub fn input_tick(input: &mut Input, host: &mut dyn Host) {
         let fg = host.game_foreground();
         input.poll(now, fg, &mut |vk| host.key_down(vk));
     }
-    if edge(input, host, Action::MenuToggle) {
-        note(Action::MenuToggle.as_str());
-        host.menu_toggle();
-        log(&format!(
-            "menu {} (overlay DrawTextW)",
-            if host.menu_open() { "OPEN" } else { "closed" }
-        ));
-    }
+    // `MenuToggle` is owned exclusively by the L1 interaction layer in `gta-vi-pets`
+    // (native list menu). It must never toggle the legacy K9 overlay menu from here.
     if edge(input, host, Action::SummonOrDismiss) {
         note(Action::SummonOrDismiss.as_str());
         host.pet_summon_or_dismiss();
@@ -1427,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_toggle_defaults_to_m_and_esc_closes_only_when_open() {
+    fn menu_toggle_is_owned_by_l1_not_input_tick() {
         let mut input = Input::new();
         let mut f = Fake::new();
         let menu_vk = input.keymap().vk(Action::MenuToggle).unwrap();
@@ -1442,21 +1436,21 @@ mod tests {
         assert_eq!(f.toggles, 0);
         assert_eq!(f.calls, vec!["menu_tick"]);
 
-        // M opens the menu and calls menu_tick at the end of the same tick.
+        // M must not toggle the legacy K9 overlay menu: input_tick only polls and ticks it.
         f.calls.clear();
         f.down = vec![menu_vk];
         f.press(&mut input, menu_vk, 1100);
         f.now = 1100;
         input_tick(&mut input, &mut f);
-        assert_eq!(f.toggles, 1);
-        assert!(f.menu_open);
-        assert_eq!(f.calls, vec!["menu_toggle", "menu_tick"]);
+        assert_eq!(f.toggles, 0, "input_tick must not toggle the overlay menu");
+        assert!(!f.menu_open);
+        assert_eq!(f.calls, vec!["menu_tick"]);
 
-        // Presses are consumed once.
+        // Presses are consumed once and never re-trigger.
         f.calls.clear();
         f.now = 1250;
         input_tick(&mut input, &mut f);
-        assert_eq!(f.toggles, 1);
+        assert_eq!(f.toggles, 0);
         assert_eq!(f.calls, vec!["menu_tick"]);
     }
 

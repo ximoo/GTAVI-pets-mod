@@ -33,6 +33,7 @@ static PREVIEW_CFG: OnceLock<vise_preview::PreviewConfig> = OnceLock::new();
 static KEY_CAPTURE: OnceLock<Mutex<vise_keys::KeyCaptureHost>> = OnceLock::new();
 static CAPTURE_CURSOR: AtomicI32 = AtomicI32::new(-1);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn handles_slot() -> &'static Mutex<gui::PageHandles> {
     HANDLES.get_or_init(|| Mutex::new(gui::PageHandles::default()))
@@ -440,6 +441,12 @@ pub fn shutdown_deferred() {
 /// Returns true only when the page is open after the call.
 pub fn open() -> bool {
     if !gameui_available() {
+        pets_host::log_line(&format!(
+            "gameui: open failed reason=unavailable created={} handles_valid={} gui_active={}",
+            CREATED.load(Ordering::Acquire),
+            handles_slot().lock().unwrap_or_else(|e| e.into_inner()).is_valid(),
+            gui::active()
+        ));
         return false;
     }
     if companion::interaction_menu_open() {
@@ -447,6 +454,7 @@ pub fn open() -> bool {
     }
     let page_id = handles_slot().lock().unwrap_or_else(|e| e.into_inner()).page_id;
     if page_id == 0 {
+        pets_host::log_line("gameui: open failed reason=no_page_id");
         return false;
     }
     // Refresh the Draft/Snapshot transaction from committed INI + runtime KeyMap on each open,
@@ -460,8 +468,14 @@ pub fn open() -> bool {
         pets_host::emit_event("pets.settings.open", "");
         true
     } else {
+        pets_host::log_line(&format!("gameui: open failed reason=settings_page_open_refused id={page_id}"));
         false
     }
+}
+
+/// Ask the script tick to open the native settings page (pause callbacks may run off-tick).
+pub fn request_open() {
+    OPEN_REQUESTED.store(true, Ordering::Release);
 }
 
 /// Create the page if needed and open it; false when native GameUI is unavailable so the
@@ -667,6 +681,9 @@ pub fn poll() {
     if !CREATED.load(Ordering::Acquire) {
         create();
         return;
+    }
+    if OPEN_REQUESTED.swap(false, Ordering::AcqRel) && !try_open() {
+        pets_host::log_line("gameui: requested open failed");
     }
     let page_id = handles_slot().lock().unwrap_or_else(|e| e.into_inner()).page_id;
     if page_id == 0 {

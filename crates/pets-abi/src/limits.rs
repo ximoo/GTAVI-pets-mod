@@ -48,6 +48,13 @@ pub const OBJECT_SCAN_MAX_RESULTS: u32 = 256;
 /// Bounds queue memory and guarantees a bounded drain per tick; not a gameplay threshold.
 pub const KEY_EVENT_QUEUE_MAX: usize = 64;
 
+/// Most rows the game's own vertical list menu accepts from one mod
+/// (VISE `scripts/lib/list_menu_helpers.luau`: `ListMenu.MAX_ROWS`, one lent label per row).
+pub const LIST_MENU_MAX_ROWS: usize = 12;
+
+/// Longest words for one list-menu row in bytes (UTF-8), matching the VISE list-menu helper.
+pub const LIST_MENU_MAX_WORDS: usize = 255;
+
 #[cfg(test)]
 mod tests {
     use super::*;

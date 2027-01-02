@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use pets_abi::{limits::KEY_EVENT_QUEUE_MAX, vise_draw_api_v1};
+use pets_abi::limits::KEY_EVENT_QUEUE_MAX;
 use pets_core::api::legacy::gamepad::{
     self, Device, GamepadConfig, GamepadState, NavAction, NavLayer,
 };
@@ -30,6 +30,7 @@ use pets_core::api::legacy::pet::{self, Host as CoreHost};
 use pets_core::api::legacy::rename::RenameOrigin;
 use pets_host::adapters::vise_gamepad;
 use pets_host::adapters::vise_interact_menu as menu_adapter;
+use pets_host::adapters::vise_list_menu::{self, ListEvent};
 use pets_host::pet_host::K9Host;
 use pets_host::log_line;
 
@@ -58,9 +59,6 @@ struct Runtime {
     last_layer: Option<ConsumeLayer>,
     open_requested: bool,
     avatar_source: PetAvatarSource,
-    avatar_ok: bool,
-    species: String,
-    bond_level: u8,
     was_partner_present: bool,
     native_context_tried: bool,
 }
@@ -74,9 +72,6 @@ impl Runtime {
             last_layer: None,
             open_requested: false,
             avatar_source: PetAvatarSource::Procedural,
-            avatar_ok: false,
-            species: String::new(),
-            bond_level: 0,
             was_partner_present: false,
             native_context_tried: false,
         }
@@ -99,7 +94,7 @@ fn layer_state(interaction_open: bool) -> LayerState {
         rebind_capture: settings::rebind_capture(),
         editing: settings::editing(),
         interact_menu: interaction_open,
-        settings_page: settings::page_open(),
+        settings_page: crate::gameui_page::gameui_active(),
         ui_menu_open: pets_host::vise_menu_open(),
     }
 }
@@ -466,7 +461,7 @@ pub(crate) fn active_pet_snapshot() -> (String, String, String, u8) {
 /// projection anchor, live pet name/uid and optional native-context experiment.
 fn refresh_interaction_menu() {
     let l = im::layout();
-    let (name, uid, species, bond_level) = active_pet_snapshot();
+    let (name, uid, species, _) = active_pet_snapshot();
     let (interaction_open, open_requested, was_partner_present, native_context_tried) = {
         let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         (rt.interaction_open, rt.open_requested, rt.was_partner_present, rt.native_context_tried)
@@ -494,11 +489,15 @@ fn refresh_interaction_menu() {
     let has_pet = !name.is_empty() && !uid.is_empty();
     let should_open = has_pet
         && (rt.open_requested
-            || (l.auto_open && rising_partner && !settings::page_open() && !settings::rebind_capture()));
+            || (l.auto_open
+                && rising_partner
+                && !crate::gameui_page::gameui_active()
+                && !settings::rebind_capture()));
     if !has_pet && rt.interaction_open {
         rt.interaction_open = false;
         rt.interaction_state = None;
         rt.cursor = 0;
+        vise_list_menu::close();
         log_line("interact_menu: close");
     }
     if should_open {
@@ -511,9 +510,6 @@ fn refresh_interaction_menu() {
         let rgba = im::emblem_rgba(l, &species);
         let ok = !rgba.is_empty();
         rt.avatar_source = avatar_source;
-        rt.avatar_ok = ok;
-        rt.species = species;
-        rt.bond_level = bond_level;
         if let Some(state) = assemble_interaction_menu(
             probe.partner_present,
             probe.partner_character,
@@ -529,10 +525,9 @@ fn refresh_interaction_menu() {
             rt.cursor = 0;
             log_line(&interaction_menu_open_log(&state));
             im::avatar_log(avatar_source, ok);
+            open_native_list_menu(&state);
         }
     } else if rt.interaction_open {
-        rt.species = species;
-        rt.bond_level = bond_level;
         rt.interaction_state = assemble_interaction_menu(
             probe.partner_present,
             probe.partner_character,
@@ -544,7 +539,65 @@ fn refresh_interaction_menu() {
         if rt.interaction_state.is_none() {
             rt.interaction_open = false;
             rt.cursor = 0;
+            vise_list_menu::close();
             log_line("interact_menu: close");
+        }
+    }
+}
+
+/// Open the game's own vertical list menu with the nested pet options. Rows use the same
+/// localized labels as the assembled L1 state; row i maps 1:1 to `state.pet_rows[i]`.
+fn open_native_list_menu(state: &InteractionMenuState) {
+    let l = im::layout();
+    let lang = if settings::lang_zh() { Language::Zh } else { Language::En };
+    let rows: Vec<(String, bool)> = state
+        .pet_rows
+        .iter()
+        .map(|row| (im::row_label(l, lang, row), true))
+        .collect();
+    if !vise_list_menu::open(&rows, 0) {
+        log_line("interact_menu: native list menu unavailable (no fallback panel)");
+    }
+}
+
+/// Route one native list-menu outcome into the L1 runtime.
+fn handle_list_event(event: ListEvent) {
+    match event {
+        ListEvent::Blocked(row) => {
+            let label = RUNTIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .interaction_state
+                .as_ref()
+                .and_then(|s| s.pet_rows.get(row))
+                .map(|r| r.action)
+                .unwrap_or("none");
+            log_line(&format!("interact_menu: blocked row={row} action={label}"));
+        }
+        ListEvent::Back(_) => {
+            let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.interaction_open {
+                rt.interaction_open = false;
+                rt.interaction_state = None;
+                rt.cursor = 0;
+                log_line("interact_menu: close");
+            }
+        }
+        ListEvent::Picked(row) => {
+            let km = settings::keymap();
+            let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pet_row) = rt
+                .interaction_state
+                .as_ref()
+                .and_then(|s| s.pet_rows.get(row))
+                .copied()
+            else {
+                return;
+            };
+            rt.cursor = row;
+            log_line(&interaction_menu_select_log(&pet_row));
+            pets_host::emit_event("pets.interact_menu.select", pet_row.action);
+            dispatch_row_action(&mut rt, pet_row.action, &km);
         }
     }
 }
@@ -557,6 +610,9 @@ pub fn tick(ui_open: bool, zh: bool, dt: f32) {
         settings::set_editing(true);
     }
     refresh_interaction_menu();
+    if let Some(ev) = vise_list_menu::update() {
+        handle_list_event(ev);
+    }
     let events = take_keys();
     let interaction_open = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).interaction_open;
     let layers = layer_state(interaction_open);
@@ -589,13 +645,8 @@ pub fn tick(ui_open: bool, zh: bool, dt: f32) {
             rt.last_layer = Some(ConsumeLayer::InteractMenu);
         }
     }
-    // Settings-page pad navigation (D-Pad / A / B / stick and the MenuToggle pad button) is
-    // routed through the same `settings::on_key` entry the keyboard uses.
-    if !poll.settings_vks.is_empty() && settings::page_open() {
-        for &vk in &poll.settings_vks {
-            settings::on_key(vk as u32, 1, 0);
-        }
-    }
+    // Pad navigation of the native GameUI settings page is owned by the game page itself;
+    // `poll.settings_vks` stays informational for the device/nav log only.
     let consumed = with_host(|h| {
         for ev in events {
             h.on_event(ev.key, ev.was_down, ev.is_up);
@@ -746,6 +797,7 @@ fn dispatch_row_action(rt: &mut Runtime, action: &str, _km: &KeyMap) {
     rt.interaction_open = false;
     rt.interaction_state = None;
     rt.cursor = 0;
+    vise_list_menu::close();
     log_line("interact_menu: close");
 }
 
@@ -755,13 +807,21 @@ fn interact_menu_key(rt: &mut Runtime, vk: i32, km: &KeyMap) {
         || vk == VK_ESCAPE
         || vk == VK_PAD_B;
     if close {
-        rt.interaction_open = false;
-        rt.interaction_state = None;
-        rt.cursor = 0;
-        log_line("interact_menu: close");
+        if rt.interaction_open || vise_list_menu::is_open() {
+            rt.interaction_open = false;
+            rt.interaction_state = None;
+            rt.cursor = 0;
+            vise_list_menu::close();
+            log_line("interact_menu: close");
+        }
         return;
     }
     let Some(st) = rt.interaction_state.as_ref() else { return };
+    // While the native list menu is on screen it owns Up/Down/A; its buttons are polled from
+    // `vise_list_menu::update` on the tick, so keyboard/pad edges must not act a second time.
+    if vise_list_menu::is_open() {
+        return;
+    }
     let rows = st.pet_rows.len();
     if rows == 0 {
         return;
@@ -814,6 +874,7 @@ pub fn close_interaction_menu() {
         rt.interaction_open = false;
         rt.interaction_state = None;
         rt.cursor = 0;
+        vise_list_menu::close();
         log_line("interact_menu: close");
     }
 }
@@ -831,26 +892,9 @@ pub fn last_consume_layer() -> Option<ConsumeLayer> {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).last_layer
 }
 
-/// Draw the floating context panel and nested pet avatar/rows inside `register_hud`.
-/// Reads only cached runtime state; never invokes game natives on the overlay thread.
-pub fn draw_interaction(api: &vise_draw_api_v1, lang: Language) {
-    let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-    if !rt.interaction_open {
-        return;
-    }
-    let Some(state) = rt.interaction_state.clone() else { return };
-    let rgba = im::emblem_rgba(im::layout(), &rt.species);
-    let _ = menu_adapter::draw_panel(
-        api,
-        &state,
-        rt.cursor,
-        lang,
-        &rt.species,
-        rt.bond_level,
-        &rgba,
-        rt.avatar_ok,
-    );
-}
+/// L1 is rendered by the game's own vertical list menu; there is no self-drawn overlay panel.
+/// Kept so the HUD callback has one stable entry point and no stale draw call is left behind.
+pub fn draw_interaction(_api: &pets_abi::vise_draw_api_v1, _lang: Language) {}
 
 /// Runtime key map access and rebind entry points (settings owns atomic INI persistence).
 #[allow(dead_code)] // / settings tab 3
@@ -890,6 +934,9 @@ pub fn shutdown() {
         log_line("companion: K9 shutdown");
     }
     ENABLED.store(false, Ordering::Relaxed);
+    // Shutdown runs off the script tick where natives are unavailable; VISE restores lent
+    // labels and closes the list itself, so only our local mirror is cleared.
+    vise_list_menu::close_local();
     close_interaction_menu();
 }
 
@@ -909,10 +956,12 @@ pub fn pet_look_step(dir: i32) {
     let _ = with_host(|h| h.pet_look_step_panel(dir));
 }
 
+#[allow(dead_code)] // native Settings page look rows read this snapshot
 pub fn pet_look_label() -> String {
     with_host(|h| h.pet_look_label()).unwrap_or_default()
 }
 
+#[allow(dead_code)] // native Settings page look rows read this snapshot
 pub fn pet_look_position() -> (i32, i32) {
     with_host(|h| h.pet_look_position()).unwrap_or((-1, 0))
 }

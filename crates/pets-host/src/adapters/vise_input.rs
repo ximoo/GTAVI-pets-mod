@@ -25,9 +25,8 @@ impl input::Host for K9Host {
     }
 
     fn menu_toggle(&mut self) {
-        let mut m = mem::take(&mut self.menu);
-        menu::menu_toggle(&mut m, self);
-        self.menu = m;
+        // L1 is the only menu toggle: it is drawn by the native list menu in `gta-vi-pets`.
+        // The legacy K9 overlay menu must never open, so this is deliberately a no-op.
     }
 
     fn menu_open(&mut self) -> bool {

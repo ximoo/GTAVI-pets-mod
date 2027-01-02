@@ -19,6 +19,13 @@ pub mod VISE {
     /// `"VISEPED1"` — `(u64 model, Vector3 pos, f32 heading)` → spawned ped.
     /// SDK-side authority; see `docs/IMPLEMENTATION-PLAN-2027-01-01.md:121`.
     pub const _CREATE_PED: u64 = 0x5649534550454431;
+
+    /// `"VISETXL1"` — `(u32 label_hash, const char* words)` → bool. Lends a game text label
+    /// our own words (VISE 1.2.5 `vise_builtins.hpp` `vise::text::set_label_hash`).
+    pub const _SET_TEXT_LABEL: u64 = 0x5649534554584C31;
+
+    /// `"VISETXL0"` — `(u32 label_hash)` → bool. Gives a lent label its game words back.
+    pub const _CLEAR_TEXT_LABEL: u64 = 0x5649534554584C30;
 }
 
 #[cfg(test)]
@@ -40,6 +47,16 @@ mod tests {
     fn create_ped_matches_vise_magic() {
         assert_eq!(VISE::_CREATE_PED, ascii_be8(b"VISEPED1"));
         assert_eq!(natives::VISE::_CREATE_PED, VISE::_CREATE_PED);
+    }
+
+    #[test]
+    fn text_label_pseudo_natives_match_vise_magic() {
+        assert_eq!(VISE::_SET_TEXT_LABEL, ascii_be8(b"VISETXL1"));
+        assert_eq!(VISE::_CLEAR_TEXT_LABEL, ascii_be8(b"VISETXL0"));
+        assert_eq!(natives::VISE::_SET_TEXT_LABEL, VISE::_SET_TEXT_LABEL);
+        assert_eq!(natives::VISE::_CLEAR_TEXT_LABEL, VISE::_CLEAR_TEXT_LABEL);
+        assert!(natives::by_hash(VISE::_SET_TEXT_LABEL).is_none());
+        assert!(natives::by_hash(VISE::_CLEAR_TEXT_LABEL).is_none());
     }
 
     #[test]

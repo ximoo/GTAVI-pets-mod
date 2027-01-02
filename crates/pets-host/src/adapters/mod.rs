@@ -43,6 +43,7 @@ pub mod vise_platform;
 pub mod vise_preview;
 pub mod vise_shapetest;
 pub mod vise_keys;
+pub mod vise_list_menu;
 pub mod vise_mark;
 pub mod vise_whistle;
 pub mod vise_gamepad;

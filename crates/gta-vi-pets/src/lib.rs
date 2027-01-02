@@ -374,11 +374,13 @@ unsafe extern "system" fn on_tick(_user: *mut c_void, dt: f64) {
             gameui_page::on_key(vk, down, mods);
             continue;
         }
-        if !settings::on_key(vk, down, mods) && !repeat && !settings::consume_back_edge(vk) {
+        if !repeat {
             companion::on_key(vk, down != 0, down == 0);
         }
     }
-    let ui_open = gameui_page::gameui_active() || settings::page_open() || pets_host::vise_menu_open();
+    let ui_open = gameui_page::gameui_active()
+        || companion::interaction_menu_open()
+        || pets_host::vise_menu_open();
     companion::tick(ui_open, settings::lang_zh(), dt);
 }
 
@@ -410,11 +412,7 @@ unsafe extern "system" fn on_hud(_user: *mut c_void, api: *const vise_draw_api_v
         return;
     }
     draw::with_api(api, || {
-        if settings::page_open() {
-            settings::draw_page();
-        } else {
-            companion::draw(w, h);
-        }
+        companion::draw(w, h);
         companion::draw_interaction(api, lang);
     });
 }
@@ -424,22 +422,16 @@ unsafe extern "system" fn on_pause_select(_user: *mut c_void, entry: vise_handle
         return 0;
     }
     PAUSE_ENTRY.store(pack_handle(entry), Ordering::Release);
-    if !gameui_page::try_open() {
-        settings::open_page();
-        if let Some(h) = pets_host::host() {
-            if let Some(active) = h.set_pause_page_active {
-                // SAFETY: `entry` is the live handle passed by VISE for this selection.
-                let _ = unsafe { active(h.ctx, entry, 1) };
-            }
-        }
-        pets_host::emit_event("pets.settings.open", "");
-    }
+    // The settings UI is the title's own Settings screen (VISE native Settings Page).
+    // There is no self-drawn fallback page; the open itself runs on the next script tick.
+    gameui_page::request_open();
+    pets_host::emit_event("pets.settings.open", "");
     1
 }
 
-/// Whether either the self-drawn settings page or the native GameUI page owns pause input.
+/// Whether the native GameUI settings page currently owns pause input.
 fn pause_settings_active() -> bool {
-    settings::page_open() || gameui_page::gameui_active()
+    gameui_page::gameui_active()
 }
 
 unsafe extern "system" fn on_pause_command(
@@ -461,12 +453,8 @@ unsafe extern "system" fn on_pause_command(
         // back to VISE and the game so no pause soft-lock can develop.
         return 0;
     }
-    // Back/B closes our settings page without unpausing or navigating the game's menus.
-    if gameui_page::gameui_active() {
-        gameui_page::cancel();
-    } else {
-        settings::close_page_ui();
-    }
+    // Back/B rolls the Draft back; the title's Settings screen handles its own navigation.
+    gameui_page::cancel();
     1
 }
 
@@ -580,7 +568,7 @@ pub unsafe extern "system" fn vise_plugin_init(
 #[no_mangle]
 pub unsafe extern "system" fn vise_plugin_shutdown(_host: *const vise_host_api_v1) {
     gameui_page::shutdown_deferred();
-    settings::close_page();
+    settings::close_transaction();
     if let Some(h) = pets_host::host() {
         let unreg = [
             (h.unregister_pause_entry, PAUSE_HANDLE.swap(0, Ordering::AcqRel)),
@@ -677,11 +665,8 @@ mod tests {
     }
 
     #[test]
-    fn pause_command_guard_allows_both_settings_layers() {
-        settings::close_page();
-        assert!(!pause_settings_active());
-        settings::open_page();
-        assert!(pause_settings_active(), "L1 pause page must reach the Back handler");
+    fn pause_command_guard_requires_the_native_settings_page() {
+        assert!(!pause_settings_active(), "no native page open in tests");
         let cmd = pets_abi::vise_pause_command_v1 {
             size: std::mem::size_of::<pets_abi::vise_pause_command_v1>() as u32,
             kind: pets_abi::VISE_PAUSE_CMD_UNKNOWN,
@@ -691,13 +676,17 @@ mod tests {
         };
         let entry = vise_handle_t { id: 7, generation: 1 };
         // SAFETY: synchronous test call with a live command struct and dummy entry handle.
-        assert_eq!(unsafe { on_pause_command(std::ptr::null_mut(), entry, &cmd) }, 1);
-        assert!(!settings::page_open(), "Back closed the L1 settings page");
-        assert!(settings::consume_back_edge(pets_core::api::legacy::input::VK_ESCAPE as u32));
+        assert_eq!(unsafe { on_pause_command(std::ptr::null_mut(), entry, &cmd) }, 0);
         let src = include_str!("lib.rs");
         assert!(
             src.contains("if !pause_settings_active() || command.is_null()"),
-            "on_pause_command must not guard on L1 page_open alone"
+            "on_pause_command must keep the native page guard"
+        );
+        let legacy_open = ["settings::", "open_page"].concat();
+        let legacy_draw = ["draw", "_page"].concat();
+        assert!(
+            !src.contains(&legacy_open) && !src.contains(&legacy_draw),
+            "the self-drawn legacy settings page must not be reachable"
         );
     }
 
